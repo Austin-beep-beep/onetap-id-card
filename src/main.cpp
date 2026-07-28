@@ -1,0 +1,4482 @@
+// ============================================================================
+//  Onetap "Labs Id" card firmware
+//  ESP32-S3-WROOM-1U-N4R8  +  GDEY0213B74 (2.13" 250x122 B/W, SSD1680)
+//  Brand font: Aftika.
+//
+//  GLOBAL CONTROLS
+//    Pages : LEFT/UP prev · RIGHT next · DOWN open menu · HOME -> ID card
+//    Menu  : UP/DOWN move · RIGHT open · LEFT/HOME back up one level
+//    In app: HOME -> back to menu   (per-app keys shown on screen)
+//    Anywhere: LONG-PRESS HOME -> jump straight to the ID card
+//
+//  MENU TREE
+//    Games : 2048 · Snake · Tic-Tac-Toe · Game of Life · Simon · Dice · Higher/Lower
+//    Tools : QR Code · Clock · Stopwatch · Timer · Qwiic Scan · Wi-Fi Setup ·
+//            WiFi/OTA · System Info · CPU & Memory · Battery Detail
+//    Settings (persisted to NVS)
+//
+//  WI-FI, FOR A NORMAL USER  (Tools > Wi-Fi Setup > RIGHT)
+//    The badge hosts its own hotspot and shows a QR code. Scanning it joins the
+//    phone to that hotspot; the setup page then opens by itself, they pick their
+//    network from a live scan and type the password. Saved to NVS — no secrets.h,
+//    no reflash, no CLI. Once online, Tools > WiFi/OTA shows a second QR that
+//    links straight to /update for drag-and-drop firmware upload from a browser.
+//
+//  REFRESH POLICY (see renderUI/renderGame/renderRegion)
+//    Every state entry, menu and tool = FULL refresh (~1.7 s, zero ghosting).
+//    In-game moves = fast partial (~0.5 s) with a de-ghost every FULL_EVERY.
+//    Settings > "Menu refresh" switches menu moves between full and partial.
+//
+//  SLEEP (Settings > Sleep mode)
+//    Deep (default)  after 30 s idle: parks on the default page, hibernates the
+//                    panel, then ~10 uA. The e-paper keeps showing the ID card
+//                    with no power. Wake = EN button (reset); optionally HOME.
+//    Light           after the timeout: ~0.5 mA, retains all state, ANY button
+//                    wakes it (deep sleep can't — 41/42/45 are not RTC pads).
+//    Neither sleeps while USB-tethered, or while a timer/stopwatch/WiFi is live.
+// ============================================================================
+#include <Arduino.h>
+#include <SPI.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include <qrcode.h>
+#include <WiFi.h>
+#include <ArduinoOTA.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <HTTPUpdateServer.h>
+#include <Update.h>             // esp_ota_* behind an Arduino face; see otaInstall()
+#include <ESPmDNS.h>
+#include <WiFiClientSecure.h>   // badge <-> dashboard sync (TLS 1.2, pinned roots)
+#include <HTTPClient.h>
+#include <time.h>
+#include <GxEPD2_BW.h>
+#include <GxEPD2_213_OneTap.h>   // lib/OneTapEPD — our fork of the GDEY0213B74 driver
+#include "esp_sleep.h"
+#include "esp_flash.h"          // esp_flash_read_id — real (physical) flash size
+#include "driver/gpio.h"
+#include "driver/rtc_io.h"      // rtc_gpio_* — holding a pull-up through deep sleep
+#include "soc/rtc_cntl_reg.h"
+
+// WiFi/OTA credentials are user-supplied and deliberately optional: without
+// include/secrets.h the firmware still builds and the network screen just says
+// "not configured". Copy include/secrets.example.h to include/secrets.h to enable.
+//
+// BADGE_NO_EMBEDDED_WIFI (set by the release env) excludes it even when the file
+// is present. That matters now that images are published for download: a
+// #define'd password ends up in the .bin as a plain string literal and comes
+// straight back out of it, so a release built on a developer's machine would
+// otherwise ship the office PSK. Production badges are provisioned through the
+// captive portal and never needed the compiled-in copy anyway.
+#if __has_include("secrets.h") && !defined(BADGE_NO_EMBEDDED_WIFI)
+  #include "secrets.h"
+#endif
+#ifndef WIFI_SSID
+  #define WIFI_SSID ""
+  #define WIFI_PASS ""
+#endif
+#ifndef OTA_PASS
+  #define OTA_PASS  ""
+#endif
+#ifndef OTA_HOST
+  #define OTA_HOST  "onetap-labsid"
+#endif
+
+// ---------------------------------------------------------------------------
+//  DIAGNOSTIC LOG
+// ---------------------------------------------------------------------------
+//  The badge has five buttons, a 250x122 panel and no debugger. The screen can
+//  only ever carry a short verdict ("Server error"), which is precisely the
+//  information that does not help when something fails — so every network path
+//  states its full reason here instead. Timestamps share the millis() clock
+//  with the 1 Hz heartbeat, so a capture can be read as one timeline.
+//
+//  Never log a response body raw: /api/badge/pair/confirm returns the device
+//  token, and a token pasted into a terminal is a token that has to be revoked.
+//  logBody() below redacts it.
+#define LOGT(tag, fmt, ...) \
+  Serial.printf("[%7lu] " tag " " fmt "\n", (unsigned long)millis(), ##__VA_ARGS__)
+
+// Print a wire-protocol body line by line, redacting the token line. Bodies are
+// small and line-oriented, which is half the reason the format is not JSON.
+static void logBody(const char* tag, const char* body) {
+  if (!body || !*body) { LOGT("", "%s <empty>", tag); return; }
+  char line[160];
+  const char* p = body;
+  while (*p) {
+    const char* nl = strchr(p, '\n');
+    size_t n = nl ? (size_t)(nl - p) : strlen(p);
+    if (n >= sizeof(line)) n = sizeof(line) - 1;
+    memcpy(line, p, n); line[n] = 0;
+    // "K <token>" is the one secret that crosses this wire.
+    if (line[0] == 'K' && line[1] == ' ')
+      snprintf(line, sizeof(line), "K <token %u chars, redacted>", (unsigned)(n - 2));
+    if (line[0]) LOGT("", "%s | %s", tag, line);
+    if (!nl) break;
+    p = nl + 1;
+  }
+}
+
+// Marginal supply mitigations (brownout during e-paper refresh on small cell):
+#define CPU_MHZ 80          // lower clock -> ~15 mA less MCU draw -> more rail headroom
+#define DISABLE_BROWNOUT 0  // set 1 to override the brownout detector (masks resets; band-aid only)
+#include "pins.h"
+#include "onetap_root_ca.h"     // ISRG Root X1 + X2 — see that file before editing
+#include "fonts/AftikaBold20pt7b.h"
+#include "fonts/AftikaBold12pt7b.h"
+#include "fonts/AftikaBold11pt7b.h"
+#include "fonts/AftikaBold10pt7b.h"
+#include "fonts/AftikaBold8pt7b.h"
+#include "fonts/AftikaSemiBold9pt7b.h"
+#include "fonts/AftikaRegular9pt7b.h"
+
+#define F_BANNER (&Aftika_Bold20pt7b)
+#define F_NAME12 (&Aftika_Bold12pt7b)
+#define F_NAME11 (&Aftika_Bold11pt7b)
+#define F_NAME10 (&Aftika_Bold10pt7b)
+#define F_BOLD8  (&Aftika_Bold8pt7b)
+#define F_HEAD   (&Aftika_SemiBold9pt7b)
+#define F_BODY   (&Aftika_Regular9pt7b)
+
+// ---- Power management ------------------------------------------------------
+//  Idle -> light sleep, wake on any button. LIGHT sleep (not deep) because it
+//  retains RAM/state and can wake on non-RTC GPIOs 41/42/45 (deep-sleep EXT1
+//  cannot).
+//  Two modes, chosen in Settings:
+//
+//   LIGHT — retains RAM and every bit of state, wakes on ANY button (incl. the
+//           non-RTC ones 41/42/45, which deep sleep physically cannot use).
+//           Costs roughly 0.5 mA.
+//
+//   DEEP  — ~10 uA, but RAM is GONE: waking is a cold boot. That is fine here
+//           because we deliberately park on the default screen first, so the
+//           image already on the panel is exactly what boots back up. Wake is
+//           the EN button (a hardware reset), optionally also HOME.
+//
+//  Dev guard for both: it will NOT sleep while a USB serial host is attached
+//  ((bool)Serial). On this board Serial is USB-Serial-JTAG, so sleeping while
+//  tethered would drop the monitor and look like a crash.
+enum SleepMode : uint8_t { SLP_OFF = 0, SLP_LIGHT = 1, SLP_DEEP = 2 };
+static uint8_t  gSleepMode    = SLP_DEEP;
+static uint32_t gSleepAfterMs = 30000;          // idle before sleeping; set from Settings
+static uint32_t gLastActivity = 0;
+static const char* gResetReason = "?";
+
+// ---- Card contents ---------------------------------------------------------
+// One version, two spellings, and the display string is DERIVED so they cannot
+// drift apart.
+//
+// FW_SEMVER is the machine-readable half: dotted numerics only, no suffix, no
+// `v`. It is what goes on the wire as `sv=` and what the dashboard compares to
+// decide whether an update exists — so a version this side cannot parse is a
+// badge that silently never updates.
+//
+// The image also has to *contain* FW_VERSION as a literal for
+// scripts/publish-firmware.mjs to check, which is what catches the classic
+// mistake of bumping the number and publishing yesterday's binary.
+#define FW_SEMVER  "1.4.0"
+#define FW_VERSION "Labs Id v" FW_SEMVER
+
+// Identity is RUNTIME now, not compile-time. Once the badge is paired it pulls
+// name/title/ID from that person's dashboard profile and caches them in NVS, so
+// one firmware image serves every badge and whoever pairs it owns it. The
+// defines below are only the pre-pairing fallback — what a freshly flashed,
+// never-paired badge shows.
+#define CARD_NAME_DEFAULT  "Austin Lawrence"
+#define CARD_TITLE_DEFAULT "Founder & CEO"
+#define CARD_ID_DEFAULT    "ID-0001"
+static char gCardName[40]  = CARD_NAME_DEFAULT;
+static char gCardTitle[40] = CARD_TITLE_DEFAULT;
+static char gCardId[20]    = CARD_ID_DEFAULT;
+// The org never comes from the server — it is the brand, not the person.
+static const char* CARD_ORG = "Onetap Labs";
+
+// Panel-EXACT driver. The generic GxEPD2_213_BN also lights this panel up, but it
+// drives partial updates from a hand-rolled LUT the library itself documents as
+// "a compromise (ghosting)" — that was the cause of the double-selection-bar
+// artifact in the menu. GDEY0213B74 is our actual panel: it uses the controller's
+// OTP partial waveform and sets useFastFullUpdate, which also cuts a full refresh
+// from 4100 ms to 1700 ms. Same geometry (128/122/250), so no layout changes.
+//
+// Verified command-for-command against Good Display's official GDEY0213B74 Arduino
+// demo (A32-GDEY0213B74-2FP-20230616). Init matches exactly: 0x01=F9,00,00 ·
+// 0x11=01 · 0x3C=05 · 0x21=00,80 · 0x18=80, SPI 10 MHz MODE0, sleep 0x10=01.
+// Two deliberate library differences, neither a defect:
+//   * partial 0x22: vendor FF, GxEPD2 FC — identical waveform bits; FC just leaves
+//     the analog/clock powered so chained partials stay cheap.
+//   * fast full: vendor writes temp 0x1A=0x64 then loads the LUT in a separate
+//     step; GxEPD2 folds it into one 0x22=D7. Same 100 C forced waveform.
+// ⚠ That 100 C figure is why GxEPD2's header says useFastFullUpdate "set false for
+//   extended (low) temperature range" — in genuinely cold ambient the fast waveform
+//   can under-drive and look washed out. Indoors it's the right trade.
+//
+// We now run lib/OneTapEPD's fork of that driver, which adds the two things upstream
+// can't do (its _Update_* are private and non-virtual): the vendor's per-update
+// BORDER WAVEFORM switch, and a runtime-selectable full-refresh speed including the
+// vendor's ~1 s "Fast 2" mode. See GxEPD2_213_OneTap.h.
+GxEPD2_BW<GxEPD2_213_OneTap, GxEPD2_213_OneTap::HEIGHT> display(
+    GxEPD2_213_OneTap(/*CS=*/ EPD_CS, /*DC=*/ EPD_DC, /*RST=*/ EPD_RST, /*BUSY=*/ EPD_BUSY));
+
+// ===========================================================================
+//  BUZZER
+// ===========================================================================
+//  Buzzer8530SMD is a MAGNETIC transducer resonant near 2.7 kHz — tones far
+//  outside ~2.0-3.5 kHz are barely audible, so keep game tones inside that band.
+//  Three independent channels, so a game can make noise without also turning the
+//  UI back into a clicker (UI clicks are the ones that cost battery, being on
+//  every keypress). Settings (Phase 2) will persist these.
+static const int BUZZER_HZ      = 2730;   // the resonant peak
+static const int BUZZER_LEDC_CH = 0;
+static bool gSndUi    = false;            // per-keypress feedback click  (off = power saving)
+static bool gSndGame  = true;             // in-game tones
+static bool gSndAlarm = true;             // timer alarm
+
+static void buzzerInit() {
+  ledcSetup(BUZZER_LEDC_CH, BUZZER_HZ, 8);
+  ledcAttachPin(PIN_BUZZER, BUZZER_LEDC_CH);
+  ledcWrite(BUZZER_LEDC_CH, 0);
+}
+// Blocking, so a tone can never overlap a panel refresh — they share a rail that
+// is already marginal, and overlapping them is what browns the board out.
+static void toneBlocking(int freq, int ms) {
+  ledcWriteTone(BUZZER_LEDC_CH, freq);
+  delay(ms);
+  ledcWrite(BUZZER_LEDC_CH, 0);
+}
+static void uiBeep()                 { if (gSndUi)   toneBlocking(BUZZER_HZ, 30); }
+static void gameTone(int f, int ms)  { if (gSndGame) toneBlocking(f, ms); }
+static void alarmTone(int pulses = 4) {
+  if (!gSndAlarm) return;
+  for (int i = 0; i < pulses; ++i) { toneBlocking(BUZZER_HZ, 150); if (i < pulses - 1) delay(70); }
+}
+
+// ===========================================================================
+//  DISPLAY helpers + power management
+// ===========================================================================
+static bool gPanelReady   = false;   // panel initialised & holding a valid RAM image
+static bool gNeedFull     = true;    // next render must be a full refresh (fresh base)
+static int  gPartialSince = 0;
+// Good Display's own demo says: "After 5 partial refreshes, implement a full screen
+// refresh to clear the ghosting caused by partial refreshes." 4 keeps us inside that.
+static const int FULL_EVERY = 4;     // de-ghost this often during partial runs
+
+// Menu/list refresh style. Full is crisp but ~1.7 s per keypress; partial redraws
+// only the rows band (~0.4 s). Exposed in Settings (Phase 2) so it can be A/B'd
+// on real hardware rather than argued about.
+static bool gMenuFullRefresh = true;
+
+// Good Display's own example warns, in bold: "Please make sure that EPD enters
+// sleep mode when refresh is completed ... Otherwise, this may result in a reduced
+// lifespan of EPD." Their demo hibernates after literally every operation. We keep
+// the panel merely powered-off between renders so chained partial refreshes stay
+// valid (hibernating drops the controller RAM the differential waveform needs), but
+// once nothing has been drawn for a while there is no partial left to protect — so
+// hibernate properly. This matters most while USB-tethered or during a long OTA,
+// where the normal sleep path that would have hibernated it never runs.
+static const uint32_t PANEL_HIBERNATE_MS = 60000;
+static uint32_t gLastRender = 0;
+
+static void panelWake() { display.init(115200, false); gPanelReady = true; }
+// powerOff drops the panel's boost rails but KEEPS controller RAM, so a following
+// partial refresh is still valid. hibernate() puts the SSD1680 in deep sleep and
+// loses that RAM — hence gNeedFull. Using hibernate between e.g. stopwatch ticks
+// would force a 1.7 s full refresh every single second, so keep these distinct.
+static void panelIdle()  { if (gPanelReady) display.powerOff(); }
+static void panelSleep() { if (gPanelReady) { display.hibernate(); gPanelReady = false; } gNeedFull = true; }
+
+static void drawCurrent();            // fwd: renders active screen from globals
+
+// FULL refresh: pages, menus, tools, and every state entry. Clears ghosting and
+// leaves a clean base for any partials that follow.
+static void renderUI() {
+  if (!gPanelReady) panelWake();
+  display.setRotation(3);
+  display.setTextWrap(false);
+  display.setFullWindow();
+  display.firstPage();
+  do { display.fillScreen(GxEPD_WHITE); drawCurrent(); } while (display.nextPage());
+  gPartialSince = 0; gNeedFull = false;     // GxEPD2 powers the panel off itself here
+  gLastRender = millis();
+}
+// FAST partial, whole screen: in-game moves. No flashing, small current spike.
+// Auto-promotes to a full refresh when there is no valid base or ghosting is due.
+static void renderGame() {
+  if (!gPanelReady || gNeedFull || gPartialSince >= FULL_EVERY) { renderUI(); return; }
+  display.setRotation(3);
+  display.setTextWrap(false);
+  display.setPartialWindow(0, 0, display.width(), display.height());
+  display.firstPage();
+  do { display.fillScreen(GxEPD_WHITE); drawCurrent(); } while (display.nextPage());
+  gPartialSince++;
+  gLastRender = millis();
+  panelIdle();
+}
+// FAST partial, sub-window: for repainting just a band (menu rows, clock digits).
+// In rotation 3 the screen's y/h map onto the panel's x axis, which GxEPD2 snaps
+// to multiples of 8 — so snap here too, or what commits to glass won't match what
+// was drawn.
+static void renderRegion(int16_t x, int16_t y, int16_t w, int16_t h) {
+  if (!gPanelReady || gNeedFull || gPartialSince >= FULL_EVERY) { renderUI(); return; }
+  int16_t y0 = y & ~7;
+  int16_t y1 = (int16_t)((y + h + 7) & ~7);
+  display.setRotation(3);
+  display.setTextWrap(false);
+  display.setPartialWindow(x, y0, w, y1 - y0);
+  display.firstPage();
+  do { display.fillScreen(GxEPD_WHITE); drawCurrent(); } while (display.nextPage());
+  gPartialSince++;
+  gLastRender = millis();
+  panelIdle();
+}
+
+static void textAt(const char* s, const GFXfont* f, int16_t x, int16_t y, uint16_t color = GxEPD_BLACK) {
+  display.setFont(f); display.setTextColor(color); display.setCursor(x, y); display.print(s);
+}
+static void drawCentered(const char* s, const GFXfont* f, int16_t yBaseline, uint16_t color = GxEPD_BLACK) {
+  display.setFont(f);
+  int16_t x1, y1; uint16_t w, h;
+  display.getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  int16_t x = (display.width() - (int16_t)w) / 2 - x1;
+  display.setTextColor(color); display.setCursor(x, yBaseline); display.print(s);
+}
+static uint16_t textW(const char* s, const GFXfont* f) {
+  display.setFont(f); int16_t x1, y1; uint16_t w, h;
+  display.getTextBounds(s, 0, 0, &x1, &y1, &w, &h); return w;
+}
+// pick the largest name font that fits maxW
+static const GFXfont* fitName(const char* s, int maxW) {
+  const GFXfont* fonts[] = { F_NAME12, F_NAME11, F_NAME10, F_BOLD8 };
+  for (auto f : fonts) if ((int)textW(s, f) <= maxW) return f;
+  return F_BOLD8;
+}
+
+// ===========================================================================
+//  STATE MACHINE
+// ===========================================================================
+enum State { ST_PAGES, ST_MENU, ST_SETTINGS, ST_QR, ST_I2C, ST_SYSINFO,
+             ST_HWINFO, ST_BATTADV,
+             ST_STOPWATCH, ST_TIMER, ST_CLOCK, ST_NET, ST_SETUP,
+             // Pipeline block sits before the games so the game states stay
+             // contiguous — SF_GAME is set per row, but keeping them together
+             // makes the SCREENS[] table readable.
+             ST_PIPELINE, ST_TASK, ST_PAIR, ST_SYNC, ST_FWUP,
+             ST_TTT, ST_DICE, ST_HILO, ST_2048, ST_SNAKE, ST_LIFE, ST_SIMON, ST_COUNT };
+static State gState = ST_PAGES;
+
+// Per-screen behaviour flags. SF_NO_SLEEP is the important one: light sleep would
+// freeze a running stopwatch and drop a WiFi session, so screens that own live
+// state opt out of it.
+enum ScreenFlags : uint8_t { SF_GAME = 1 << 0, SF_NO_SLEEP = 1 << 1, SF_TICK_1S = 1 << 2 };
+struct Screen {
+  void (*draw)();
+  void (*key)(int idx, bool longPress);
+  uint8_t flags;
+};
+// SCREENS[] is defined below the draw/key functions it points at; drawCurrent()
+// and the sleep check are defined after it.
+
+static int  gPage = 0;              // 0 card, 1 banner, 2 auth, 3 pipeline summary
+static const int NUM_PAGES = 4;
+
+// ---- reusable scrolling list (menus, settings, I2C scan results) ------------
+struct ListView { int8_t sel, top, n; };
+static const int LIST_ROWS = 5;     // rows that fit under the 22 px header
+
+static void listMove(ListView& v, int delta) {
+  if (v.n <= 0) return;
+  v.sel = (int8_t)(((v.sel + delta) % v.n + v.n) % v.n);        // wraps both ways
+  if (v.sel < v.top)                v.top = v.sel;              // scrolled off the top
+  if (v.sel >= v.top + LIST_ROWS)   v.top = (int8_t)(v.sel - LIST_ROWS + 1);
+  int8_t maxTop = (int8_t)(v.n > LIST_ROWS ? v.n - LIST_ROWS : 0);
+  if (v.top > maxTop) v.top = maxTop;
+  if (v.top < 0)      v.top = 0;
+}
+
+// ---- menu tree (two levels; a flat parent table is enough at this depth) ----
+enum MenuId : uint8_t { MENU_ROOT, MENU_GAMES, MENU_TOOLS, MENU_COUNT };
+struct MenuDef { const char* title; const char* const* items; int8_t n; };
+
+static const char* const ITEMS_ROOT[]  = { "Pipeline", "Games", "Tools", "Settings",
+                                           "Back to Card" };
+static const char* const ITEMS_GAMES[] = { "2048", "Snake", "Tic-Tac-Toe", "Game of Life",
+                                           "Simon", "Dice Roll", "Higher / Lower", "< Back" };
+static const char* const ITEMS_TOOLS[] = { "QR Code", "Clock", "Stopwatch", "Timer",
+                                           "Qwiic Scan", "Wi-Fi Setup", "WiFi / OTA",
+                                           "System Info", "CPU & Memory", "Battery Detail",
+                                           // The two dashboard-facing items sit
+                                           // together at the end: one links the
+                                           // badge to a person, the other pulls
+                                           // what that link makes available.
+                                           "Pair Badge", "Check for Update",
+                                           "< Back" };
+
+// Counts derive from the arrays. They used to be written out three times — here,
+// in gMenuView below, and in the launchSelected switch — and adding one item
+// meant remembering all three. NELEM removes two of the three.
+#define NELEM(a) ((int8_t)(sizeof(a) / sizeof((a)[0])))
+static const MenuDef MENUS[MENU_COUNT] = {
+  { "MENU",  ITEMS_ROOT,  NELEM(ITEMS_ROOT)  },
+  { "GAMES", ITEMS_GAMES, NELEM(ITEMS_GAMES) },   // submenus exceed LIST_ROWS, so they scroll
+  { "TOOLS", ITEMS_TOOLS, NELEM(ITEMS_TOOLS) },
+};
+static MenuId   gMenuId = MENU_ROOT;
+// Selection/scroll persist per menu, so stepping back up lands where you left.
+// `.n` is filled from MENUS[] in setup() rather than duplicated here.
+static ListView gMenuView[MENU_COUNT] = {};
+
+// --- Tic-Tac-Toe ---
+static uint8_t ttt[9];             // 0 empty, 1 = X (you), 2 = O (cpu)
+static int  tttCur = 0;
+static int  tttWinner = 0;         // 0 none, 1 X, 2 O, 3 draw
+static void tttReset() { for (int i = 0; i < 9; ++i) ttt[i] = 0; tttCur = 0; tttWinner = 0; }
+static int  tttLineWinner() {
+  static const int L[8][3] = {{0,1,2},{3,4,5},{6,7,8},{0,3,6},{1,4,7},{2,5,8},{0,4,8},{2,4,6}};
+  for (auto& l : L) if (ttt[l[0]] && ttt[l[0]] == ttt[l[1]] && ttt[l[1]] == ttt[l[2]]) return ttt[l[0]];
+  return 0;
+}
+static bool tttFull() { for (int i = 0; i < 9; ++i) if (!ttt[i]) return false; return true; }
+static int  tttTryLine(int who) {  // returns a cell that completes/blocks a line for 'who', else -1
+  static const int L[8][3] = {{0,1,2},{3,4,5},{6,7,8},{0,3,6},{1,4,7},{2,5,8},{0,4,8},{2,4,6}};
+  for (auto& l : L) {
+    int cnt = 0, empty = -1;
+    for (int k = 0; k < 3; ++k) { if (ttt[l[k]] == who) cnt++; else if (!ttt[l[k]]) empty = l[k]; }
+    if (cnt == 2 && empty >= 0) return empty;
+  }
+  return -1;
+}
+static void tttCpuMove() {
+  int m = tttTryLine(2);                       // win
+  if (m < 0) m = tttTryLine(1);                // block
+  if (m < 0 && !ttt[4]) m = 4;                 // center
+  if (m < 0) { int c[4] = {0,2,6,8}; for (int i = 0; i < 4; ++i) if (!ttt[c[i]]) { m = c[i]; break; } }
+  if (m < 0) for (int i = 0; i < 9; ++i) if (!ttt[i]) { m = i; break; }
+  if (m >= 0) ttt[m] = 2;
+}
+static void tttPlace() {
+  if (tttWinner || ttt[tttCur]) return;
+  ttt[tttCur] = 1; gameTone(2730, 40);
+  tttWinner = tttLineWinner();
+  if (!tttWinner && !tttFull()) { tttCpuMove(); tttWinner = tttLineWinner(); }
+  if (!tttWinner && tttFull()) tttWinner = 3;
+  if (tttWinner == 1) { gameTone(2730, 90); delay(60); gameTone(3200, 120); }  // win fanfare
+  else if (tttWinner == 2 || tttWinner == 3) gameTone(2100, 200);              // stay in band
+}
+
+// --- Dice ---
+static int gDie = 1;
+
+// --- Higher / Lower ---
+static int  hiloCur = 50, hiloScore = 0; static bool hiloOver = false;
+static void hiloReset() { hiloCur = (int)random(1, 101); hiloScore = 0; hiloOver = false; }
+static void hiloGuess(bool higher) {
+  if (hiloOver) return;
+  int nxt = (int)random(1, 101);
+  bool ok = higher ? (nxt >= hiloCur) : (nxt <= hiloCur);
+  if (ok) { hiloScore++; hiloCur = nxt; gameTone(2730, 40); }
+  else    { hiloOver = true; gameTone(2100, 250); }
+}
+
+// ===========================================================================
+//  GAME: 2048   (best e-paper fit — fully turn-based, one refresh per move)
+// ===========================================================================
+static uint16_t g2048[16];          // stores the VALUE (2,4,8..), 0 = empty
+static uint32_t g2048Score = 0, g2048Best = 0;
+static bool     g2048Over = false;
+static void g2048Spawn() {
+  int free_[16], n = 0;
+  for (int i = 0; i < 16; ++i) if (!g2048[i]) free_[n++] = i;
+  if (!n) return;
+  g2048[free_[random(0, n)]] = (random(0, 10) == 0) ? 4 : 2;   // 10% fours
+}
+static void g2048Reset() {
+  for (int i = 0; i < 16; ++i) g2048[i] = 0;
+  g2048Score = 0; g2048Over = false;
+  g2048Spawn(); g2048Spawn();
+}
+// Collapse one line of 4 (already ordered in the direction of travel).
+// Returns true if anything moved or merged.
+static bool g2048Line(uint16_t* v) {
+  uint16_t t[4] = {0,0,0,0}; int k = 0; bool changed = false;
+  for (int i = 0; i < 4; ++i) if (v[i]) t[k++] = v[i];         // compact
+  for (int i = 0; i < 3; ++i)                                   // merge once per pair
+    if (t[i] && t[i] == t[i+1]) {
+      t[i] = (uint16_t)(t[i] * 2); g2048Score += t[i];
+      for (int j = i + 1; j < 3; ++j) t[j] = t[j+1];
+      t[3] = 0;
+    }
+  for (int i = 0; i < 4; ++i) { if (v[i] != t[i]) changed = true; v[i] = t[i]; }
+  return changed;
+}
+static bool g2048Move(int dir) {    // 0=left 1=right 2=up 3=down
+  bool moved = false;
+  for (int a = 0; a < 4; ++a) {
+    uint16_t line[4];
+    for (int b = 0; b < 4; ++b) {
+      int idx = (dir < 2) ? a * 4 + (dir == 0 ? b : 3 - b)
+                          : (dir == 2 ? b : 3 - b) * 4 + a;
+      line[b] = g2048[idx];
+    }
+    if (g2048Line(line)) moved = true;
+    for (int b = 0; b < 4; ++b) {
+      int idx = (dir < 2) ? a * 4 + (dir == 0 ? b : 3 - b)
+                          : (dir == 2 ? b : 3 - b) * 4 + a;
+      g2048[idx] = line[b];
+    }
+  }
+  return moved;
+}
+static bool g2048CanMove() {
+  for (int i = 0; i < 16; ++i) if (!g2048[i]) return true;
+  for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) {
+    uint16_t v = g2048[r*4+c];
+    if (c < 3 && v == g2048[r*4+c+1]) return true;
+    if (r < 3 && v == g2048[(r+1)*4+c]) return true;
+  }
+  return false;
+}
+// Returns false for an illegal move, so the caller can skip a pointless refresh.
+static bool g2048Do(int dir) {
+  if (g2048Over) return false;
+  if (!g2048Move(dir)) return false;            // nothing slid or merged
+  g2048Spawn();
+  if (g2048Score > g2048Best) g2048Best = g2048Score;
+  if (!g2048CanMove()) g2048Over = true;
+  return true;
+}
+
+// ===========================================================================
+//  GAME: Snake  (TURN-BASED — one step per keypress)
+// ===========================================================================
+//  Deliberately not real-time: a partial refresh is ~0.5 s, so an arcade-paced
+//  snake would be unplayable, would need a permanent wake lock, and would eat the
+//  50 mAh cell. One step per press reads as a puzzle and costs nothing idle.
+static const int SNK_W = 24, SNK_H = 11;        // 8 px cells over 192x88 play area
+static uint8_t snkX[80], snkY[80];
+static int     snkLen = 0, snkDir = 0;          // dir 0=R 1=D 2=L 3=U
+static uint8_t snkFx = 0, snkFy = 0;
+static int     snkScore = 0, snkBest = 0;
+static bool    snkDead = false;
+static void snkFood() {
+  for (int tries = 0; tries < 200; ++tries) {
+    uint8_t x = (uint8_t)random(0, SNK_W), y = (uint8_t)random(0, SNK_H);
+    bool hit = false;
+    for (int i = 0; i < snkLen; ++i) if (snkX[i] == x && snkY[i] == y) { hit = true; break; }
+    if (!hit) { snkFx = x; snkFy = y; return; }
+  }
+}
+static void snkReset() {
+  snkLen = 3; snkDir = 0; snkScore = 0; snkDead = false;
+  for (int i = 0; i < snkLen; ++i) { snkX[i] = (uint8_t)(3 - i); snkY[i] = SNK_H / 2; }
+  snkFood();
+}
+static void snkStep() {
+  if (snkDead) return;
+  int nx = snkX[0], ny = snkY[0];
+  if      (snkDir == 0) nx++; else if (snkDir == 1) ny++;
+  else if (snkDir == 2) nx--; else                  ny--;
+  if (nx < 0 || ny < 0 || nx >= SNK_W || ny >= SNK_H) { snkDead = true; gameTone(2100, 220); return; }
+  for (int i = 0; i < snkLen; ++i)
+    if (snkX[i] == nx && snkY[i] == ny) { snkDead = true; gameTone(2100, 220); return; }
+  bool ate = (nx == snkFx && ny == snkFy);
+  if (ate && snkLen < (int)sizeof(snkX)) snkLen++;
+  for (int i = snkLen - 1; i > 0; --i) { snkX[i] = snkX[i-1]; snkY[i] = snkY[i-1]; }
+  snkX[0] = (uint8_t)nx; snkY[0] = (uint8_t)ny;
+  if (ate) { snkScore++; if (snkScore > snkBest) snkBest = snkScore; snkFood(); gameTone(2900, 40); }
+}
+static void snkTurn(int d) { if (!snkDead && (d + 2) % 4 != snkDir) snkDir = d; snkStep(); }
+
+// ===========================================================================
+//  GAME: Conway's Game of Life
+// ===========================================================================
+static const int LIFE_W = 40, LIFE_H = 18;      // 6 px cells over 240x108
+static uint8_t lifeGrid[LIFE_H][LIFE_W];
+static uint32_t lifeGen = 0;
+static int      lifeSeed = 0;
+static void lifeClear() { memset(lifeGrid, 0, sizeof(lifeGrid)); lifeGen = 0; }
+static void lifeSet(int x, int y) { if (x>=0&&y>=0&&x<LIFE_W&&y<LIFE_H) lifeGrid[y][x] = 1; }
+static void lifeSeedPattern(int which) {
+  lifeClear();
+  if (which == 0) {                             // random soup
+    for (int y = 0; y < LIFE_H; ++y) for (int x = 0; x < LIFE_W; ++x)
+      lifeGrid[y][x] = (uint8_t)(random(0, 100) < 32);
+  } else if (which == 1) {                      // gliders
+    for (int g = 0; g < 3; ++g) {
+      int ox = 4 + g * 12, oy = 3 + g * 4;
+      lifeSet(ox+1,oy); lifeSet(ox+2,oy+1); lifeSet(ox,oy+2); lifeSet(ox+1,oy+2); lifeSet(ox+2,oy+2);
+    }
+  } else {                                      // pulsar
+    int ox = LIFE_W/2 - 6, oy = LIFE_H/2 - 6;
+    const int p[][2] = {{2,0},{3,0},{4,0},{8,0},{9,0},{10,0}};
+    for (auto& c : p) { lifeSet(ox+c[0],oy+c[1]); lifeSet(ox+c[0],oy+12);
+                        lifeSet(ox+c[1],oy+c[0]); lifeSet(ox+12,oy+c[0]);
+                        lifeSet(ox+c[0],oy+5);  lifeSet(ox+c[0],oy+7);
+                        lifeSet(ox+5,oy+c[0]);  lifeSet(ox+7,oy+c[0]); }
+  }
+  lifeGen = 0;
+}
+static int lifePop() {
+  int n = 0; for (int y=0;y<LIFE_H;++y) for (int x=0;x<LIFE_W;++x) n += lifeGrid[y][x]; return n;
+}
+static void lifeStep() {                        // toroidal wrap
+  static uint8_t nxt[LIFE_H][LIFE_W];
+  for (int y = 0; y < LIFE_H; ++y) for (int x = 0; x < LIFE_W; ++x) {
+    int n = 0;
+    for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+      if (!dx && !dy) continue;
+      n += lifeGrid[(y+dy+LIFE_H)%LIFE_H][(x+dx+LIFE_W)%LIFE_W];
+    }
+    nxt[y][x] = (uint8_t)(lifeGrid[y][x] ? (n == 2 || n == 3) : (n == 3));
+  }
+  memcpy(lifeGrid, nxt, sizeof(lifeGrid));
+  lifeGen++;
+}
+
+// ===========================================================================
+//  GAME: Simon  (sequence memory)
+// ===========================================================================
+//  Tones must sit in the Buzzer8530SMD's ~2.0-3.5 kHz resonant band or they are
+//  inaudible, so the four pads are close in pitch — which is why each pad ALSO
+//  gets a distinct on-screen shape and highlight. The game is fully playable with
+//  sound off.
+static const int SIMON_TONE[4] = { 2200, 2500, 2800, 3200 };
+static uint8_t simonSeq[32];
+static int  simonLen = 0, simonPos = 0, simonBest = 0;
+static bool simonOver = false, simonShowing = false;
+static int  simonFlash = -1;                     // pad to highlight while playing back
+static void simonReset() { simonLen = 0; simonPos = 0; simonOver = false; simonFlash = -1; }
+
+// --- Battery / charging ---
+//  The MCP73831 STAT pin (U5.1) is NOT wired to a GPIO on this board — it only
+//  drives LED1 — and USB VBUS only feeds the 5V rail. So there is no direct
+//  "charging" signal to read. Two ways to get one:
+//   (A) RELIABLE: jumper MCP73831 STAT (U5 pin 1) -> a free GPIO (e.g. IO21),
+//       then set CHARGE_STAT_PIN below. STAT is open-drain, LOW while charging.
+//   (B) FALLBACK (default, no hardware): infer charging from a RISING battery
+//       voltage. Shows the bolt while the cell is actually taking charge; clears
+//       when full (flat) or on battery (falling). Approximate, but solder-free.
+#define CHARGE_STAT_PIN -1        // set to e.g. 21 if you wire STAT -> that GPIO
+
+static float gVbat = 0; static int gPct = 0;
+static bool  gCharging = false;
+static float gVbatPrev = 0;
+static bool  gRadioUp = false;      // set by radioBegin/radioEnd
+static bool  gBattStale = false;    // reading is old because the radio owns ADC2
+// What the ID card currently has painted, so background sampling can't mask a change.
+static int   gPctPainted = -1;
+static bool  gChgPainted = false;
+
+// A linear 3.30-4.20 V map badly misreads a LiPo, which spends most of its charge
+// between 3.7 and 4.0 V — a nearly-full cell would show ~45%. Piecewise curve of
+// the real discharge shape instead.
+static int lipoPct(float v) {
+  struct P { float v; int p; };
+  static const P C[] = { {3.30f,0}, {3.60f,10}, {3.70f,25}, {3.80f,50},
+                         {3.95f,75}, {4.10f,95}, {4.20f,100} };
+  const int n = sizeof(C) / sizeof(C[0]);
+  if (v <= C[0].v)     return 0;
+  if (v >= C[n-1].v)   return 100;
+  for (int i = 1; i < n; ++i)
+    if (v < C[i].v) {
+      float f = (v - C[i-1].v) / (C[i].v - C[i-1].v);
+      return (int)(C[i-1].p + f * (C[i].p - C[i-1].p) + 0.5f);
+    }
+  return 100;
+}
+// ---- cell spec + charge-rate math (drives the advanced battery page) --------
+#define BATT_CAPACITY_MAH 50.0f      // the installed cell
+#define R9_KOHM           2.0f       // MCP73831 PROG resistor -> I_chg = 1000/R9 mA
+#define DRAW_IDLE_MA      0.5f       // light sleep, panel hibernating
+#define DRAW_DEEP_MA      0.01f      // deep sleep (~10 uA) — cell self-discharge dominates here
+#define DRAW_AWAKE_MA     35.0f      // CPU 80 MHz, panel idle between refreshes
+
+// Voltage history for the sparkline. uint16 millivolts keeps it to 128 bytes.
+static const int VHIST_N = 64;
+static uint16_t gVHist[VHIST_N];
+static int      gVHistN = 0, gVHistHead = 0;
+static uint16_t gVMin = 0xFFFF, gVMax = 0;
+static void vhistPush(uint16_t mv) {
+  gVHist[gVHistHead] = mv;
+  gVHistHead = (gVHistHead + 1) % VHIST_N;
+  if (gVHistN < VHIST_N) gVHistN++;
+  if (mv < gVMin) gVMin = mv;
+  if (mv > gVMax) gVMax = mv;
+}
+
+static void battRead() {
+  // IO18 is ADC2, which the WiFi peripheral takes over. It fails SILENTLY (returns
+  // plausible garbage), so the only protection is not reading it while the radio is up.
+  if (gRadioUp) { gBattStale = true; return; }
+  uint32_t acc = 0;
+  for (int i = 0; i < 8; ++i) acc += analogReadMilliVolts(PIN_VBAT_ADC);
+  gVbat = (acc / 8) * 2.0f / 1000.0f;                  // R13/R14 = 100k/100k divider
+  gPct  = lipoPct(gVbat);
+  gBattStale = false;
+  vhistPush((uint16_t)(gVbat * 1000.0f + 0.5f));
+#if CHARGE_STAT_PIN >= 0
+  gCharging = (digitalRead(CHARGE_STAT_PIN) == LOW);   // open-drain: LOW = charging
+#else
+  if (gVbatPrev > 0) {                                 // need a prior sample to compare
+    if      (gVbat > gVbatPrev + 0.012f) gCharging = true;    // climbing -> charging
+    else if (gVbat < gVbatPrev - 0.012f) gCharging = false;   // dropping -> on battery
+    // flat (full / idle): keep previous state
+  }
+  gVbatPrev = gVbat;
+#endif
+}
+
+// ===========================================================================
+//  QR CODE  (contact / URL payloads)
+// ===========================================================================
+//  ricmoo/QRCode does NOT check that a payload fits the chosen version — its own
+//  source carries an "@TODO: Return error if data is too big" — so pick the
+//  version from the byte-mode capacity table ourselves instead of trusting a
+//  return code. Capacities below are for ECC_LOW, byte mode.
+//  Size budget: the page draws with no header, so 122 px is available. A version
+//  is rendered as (size + 2*quiet) * scale px; version 4 (33 modules) + 2-module
+//  quiet zone at 3 px/module = 111 px, which fits. Version 5 needs scale 2, whose
+//  0.39 mm modules get marginal to scan — so keep payloads inside version 4.
+static const uint16_t QR_CAP_L[] = { 0, 17, 32, 53, 78, 106, 134 };  // index = version
+static const int      QR_VER_MAX = 6;
+static uint8_t gQrBuf[224];          // >= qrcode_getBufferSize(6) = 211
+static int     gQrSel = 0;
+
+static uint8_t qrPickVersion(size_t len) {
+  for (int v = 1; v <= QR_VER_MAX; ++v) if (len <= QR_CAP_L[v]) return (uint8_t)v;
+  return 0;                          // too long to encode
+}
+struct QrPayload { const char* label; const char* data; };
+// MECARD (not vCard) — far more compact, and every phone camera understands it.
+// The contact payload is BUILT AT RUNTIME now that the name comes from a paired
+// profile: it used to be a literal containing "Lawrence,Austin", and a longer
+// name would silently push the payload past version 4's 78-byte cap straight
+// into drawQr's "payload too long" branch.
+static char gQrContact[96] = "";
+static QrPayload QR_PAYLOADS[] = {
+  { "Contact", gQrContact },
+  { "Website", "https://onetaplabs.com" },
+};
+static const int QR_N = sizeof(QR_PAYLOADS) / sizeof(QR_PAYLOADS[0]);
+
+// "Austin Lawrence" -> "Lawrence,Austin" (MECARD wants family,given).
+static void mecardName(char* out, size_t n) {
+  const char* sp = strrchr(gCardName, ' ');
+  if (!sp) { strlcpy(out, gCardName, n); return; }
+  size_t famLen = strlen(sp + 1);
+  if (famLen + 1 >= n) { strlcpy(out, gCardName, n); return; }
+  strlcpy(out, sp + 1, n);                       // family
+  strlcat(out, ",", n);
+  size_t given = (size_t)(sp - gCardName);       // given (may be several words)
+  size_t room  = n - strlen(out) - 1;
+  strncat(out, gCardName, given < room ? given : room);
+}
+
+// Build the largest contact payload that still fits QR version 4, degrading
+// field by field. Anything past QR_CAP_L[4] renders at scale 2, whose 0.39 mm
+// modules are marginal to scan off e-paper — so dropping ORG/URL is strictly
+// better than shipping a QR that no phone can read.
+static void qrRebuildContact() {
+  char nm[64];
+  mecardName(nm, sizeof(nm));
+  const uint16_t cap = QR_CAP_L[4];
+
+  snprintf(gQrContact, sizeof(gQrContact),
+           "MECARD:N:%s;ORG:%s;URL:onetaplabs.com;;", nm, CARD_ORG);
+  if (strlen(gQrContact) <= cap) return;
+
+  snprintf(gQrContact, sizeof(gQrContact), "MECARD:N:%s;URL:onetaplabs.com;;", nm);
+  if (strlen(gQrContact) <= cap) return;
+
+  snprintf(gQrContact, sizeof(gQrContact), "MECARD:N:%s;;", nm);
+  if (strlen(gQrContact) <= cap) return;
+
+  // A name alone that cannot fit v4 means something is badly wrong with the
+  // profile; truncate rather than hand drawQr an unencodable payload.
+  gQrContact[cap] = 0;
+}
+
+// ===========================================================================
+//  ADVANCED HARDWARE MONITOR
+// ===========================================================================
+//  ESP.getFlashChipSize() only reports what the BOOTLOADER HEADER was built with,
+//  so a mis-specified board definition looks self-consistent. Reading the flash
+//  chip's JEDEC id gives the PHYSICAL size, which is the only way to settle this
+//  module's identity from software (the BOM says N16R2, the build is configured
+//  N4R8). Capacity byte is a power of two: 0x16=4MB, 0x17=8MB, 0x18=16MB.
+static uint32_t flashPhysBytes() {
+  static uint32_t cached = 0;
+  if (cached) return cached;
+  uint32_t id = 0;
+  if (esp_flash_read_id(esp_flash_default_chip, &id) == ESP_OK) {
+    uint8_t cap = (uint8_t)(id & 0xFF);
+    if (cap >= 0x10 && cap <= 0x20) cached = 1UL << cap;
+  }
+  return cached;                                  // 0 = couldn't read
+}
+static const char* flashModeName() {
+  switch (ESP.getFlashChipMode()) {
+    case FM_QIO:  return "QIO";
+    case FM_QOUT: return "QOUT";
+    case FM_DIO:  return "DIO";
+    case FM_DOUT: return "DOUT";
+    case FM_FAST_READ: return "FASTRD";
+    case FM_SLOW_READ: return "SLOWRD";
+    default: return "?";
+  }
+}
+static const char* fmtKB(char* b, size_t n, uint32_t bytes) {
+  snprintf(b, n, "%u K", (unsigned)(bytes / 1024));
+  return b;
+}
+static const char* fmtMB(char* b, size_t n, uint32_t bytes) {
+  if (!bytes) return "--";
+  if (bytes % (1024UL * 1024UL) == 0) snprintf(b, n, "%u MB", (unsigned)(bytes / (1024UL * 1024UL)));
+  else                                snprintf(b, n, "%.1f MB", bytes / (1024.0 * 1024.0));
+  return b;
+}
+
+enum HwRow { HW_CHIP, HW_CORES, HW_CLOCK, HW_APB,
+             HW_HEAP, HW_HEAPFREE, HW_HEAPMIN, HW_HEAPBLK,
+             HW_PSRAM, HW_PSRAMFREE,
+             HW_FLASHCFG, HW_FLASHPHYS, HW_FLASHMODE, HW_FLASHSPD,
+             HW_FW, HW_APPFREE, HW_BACK, HW_N };
+static const char* const HW_LABELS[] = {
+  "Chip", "Cores", "CPU clock", "APB clock",
+  "Heap total", "Heap free", "Heap min", "Largest blk",
+  "PSRAM", "PSRAM free",
+  "Flash cfg", "Flash phys", "Flash mode", "Flash speed",
+  "Firmware", "App free", "< Back",
+};
+static_assert(sizeof(HW_LABELS) / sizeof(HW_LABELS[0]) == HW_N, "HW_LABELS must match HwRow");
+
+// ===========================================================================
+//  QWIIC / I2C SCAN
+// ===========================================================================
+static uint8_t gI2cAddr[16];
+static int     gI2cN = 0;
+static void i2cScan() {
+  gI2cN = 0;
+  for (uint8_t a = 8; a < 120 && gI2cN < 16; ++a) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) gI2cAddr[gI2cN++] = a;
+  }
+}
+// Best-guess identification for the parts most likely on a Qwiic bus.
+static const char* i2cName(uint8_t a) {
+  switch (a) {
+    case 0x0C: case 0x0D: return "AK8963 mag";
+    case 0x18: case 0x19: return "LIS3DH accel";
+    case 0x1C: case 0x1E: return "LSM303 / MMA";
+    case 0x20: case 0x21:
+    case 0x22: case 0x23: return "PCF8574 GPIO";
+    case 0x27: return "PCF8574 / LCD";
+    case 0x29: return "VL53L0X / TSL2591";
+    case 0x38: return "AHT20 / touch";
+    case 0x39: return "APDS9960";
+    case 0x3C: case 0x3D: return "SSD1306 OLED";
+    case 0x40: return "INA219 / SHT31";
+    case 0x44: case 0x45: return "SHT3x";
+    case 0x48: return "ADS1115 / TMP102";
+    case 0x50: case 0x51: return "EEPROM";
+    case 0x53: return "ADXL345";
+    case 0x57: return "MAX3010x";
+    case 0x5A: return "CCS811 / MPR121";
+    case 0x60: return "MCP4725 / Si5351";
+    case 0x68: case 0x69: return "MPU6050 / DS3231";
+    case 0x6A: case 0x6B: return "LSM6DS IMU";
+    case 0x76: case 0x77: return "BME280 / BMP3xx";
+    default:   return "unknown";
+  }
+}
+
+// NVS handle — declared here because both the radio (last-known epoch) and the
+// settings editor persist through it.
+static Preferences gPrefs;
+static const char* NVS_NS = "onetapid";
+
+// ===========================================================================
+//  BADGE IDENTITY, PAIRING TOKEN, AND THE OFFLINE PIPELINE CACHE
+// ===========================================================================
+//  Everything here exists because of one hardware fact: deep sleep is the
+//  default, and a deep-sleep wake is a COLD BOOT. RAM does not survive it. If
+//  the task list lived only in RAM, every single wake would need Wi-Fi — and
+//  Wi-Fi on this board is gated on external power. So the list is cached in
+//  NVS, the screen works offline, and syncing is the exception rather than the
+//  path.
+//
+//  ⚠ Preferences keys are capped at 15 characters. Silently truncating two keys
+//  to the same prefix would make them alias.
+static const char* K_TOKEN   = "dev_tok";
+static const char* K_NAME    = "pf_name";
+static const char* K_TITLE   = "pf_title";
+static const char* K_BID     = "pf_id";
+static const char* K_PIPE    = "pipe_v1";
+static const char* K_SYNCAT  = "sync_at";
+static const char* K_NEXTTRY = "sync_next";
+// How the last firmware update went, in the exact form it goes on the wire
+// ("ok|1.5.0" or "err|1.5.0|<reason>"). It lives in NVS because the badge
+// cannot report a success at the time it happens — succeeding means rebooting,
+// and the reboot ends the conversation. It is sent on the next sync, which for
+// a success is being sent by the new image.
+static const char* K_OTAREP  = "ota_rep";
+
+// Must equal MAX_TASKS in the dashboard's lib/badge/wire.ts. Both sides cap, so
+// a mismatch truncates rather than overruns — but they should not disagree.
+static const int PIPE_MAX = 12;
+
+struct PipeTask {
+  char     id[9];        // first 8 hex of the task uuid — enough to correlate
+  char     title[57];    // MAX_TITLE 56 + NUL
+  char     project[25];  // MAX_PROJECT 24 + NUL
+  uint16_t due;          // days since 2020-01-01; 0 = no due date
+  uint8_t  status;       // 0 todo · 1 in_progress · 2 in_review · 3 done
+  uint8_t  prio;         // 0 low · 1 medium · 2 high
+};
+struct PipeCache {
+  uint16_t magic;        // 0x0BAD — distinguishes "never written" from "zeroed"
+  uint8_t  version;      // bump to invalidate the whole cache on a layout change
+  uint8_t  n;            // tasks actually stored
+  uint16_t total;        // tasks the server says exist (may exceed n)
+  uint32_t syncedAt;     // UTC epoch of the sync that produced this
+  PipeTask t[PIPE_MAX];
+};
+static const uint16_t PIPE_MAGIC   = 0x0BAD;
+static const uint8_t  PIPE_VERSION = 1;
+static_assert(sizeof(PipeCache) <= 1400, "pipe cache must sit comfortably in NVS");
+// ListView::n is int8_t; 12 is safe but the cap must be asserted, not assumed.
+static_assert(PIPE_MAX <= 127, "PIPE_MAX must fit ListView::n (int8_t)");
+
+static PipeCache gPipe = {};
+static char      gDevToken[64] = "";
+static int       gPipeSel = 0;
+// Declared here rather than beside the drawing code because the sync engine —
+// which sits above it in this file — resets the selection after a fetch.
+static ListView  gPipeView = { 0, 0, 0 };
+static char      gSyncMsg[40] = "";     // last sync outcome, shown on the screen
+
+// ---- identity ---------------------------------------------------------------
+static void qrRebuildContact();      // fwd: the contact QR embeds the name
+
+static void identityLoad() {
+  gPrefs.begin(NVS_NS, true);
+  String n = gPrefs.getString(K_NAME, "");
+  String t = gPrefs.getString(K_TITLE, "");
+  String i = gPrefs.getString(K_BID, "");
+  gPrefs.end();
+  // Each field falls back independently: a profile with no title should still
+  // get its name onto the card.
+  if (n.length()) strlcpy(gCardName,  n.c_str(), sizeof(gCardName));
+  if (t.length()) strlcpy(gCardTitle, t.c_str(), sizeof(gCardTitle));
+  if (i.length()) strlcpy(gCardId,    i.c_str(), sizeof(gCardId));
+}
+static void identitySave(const char* n, const char* t, const char* i) {
+  gPrefs.begin(NVS_NS, false);
+  if (n && *n) { gPrefs.putString(K_NAME,  n); strlcpy(gCardName,  n, sizeof(gCardName)); }
+  if (t && *t) { gPrefs.putString(K_TITLE, t); strlcpy(gCardTitle, t, sizeof(gCardTitle)); }
+  if (i && *i) { gPrefs.putString(K_BID,   i); strlcpy(gCardId,    i, sizeof(gCardId)); }
+  gPrefs.end();
+  qrRebuildContact();               // the contact QR embeds the name
+}
+
+// ---- pairing token ----------------------------------------------------------
+static void tokenLoad() {
+  gPrefs.begin(NVS_NS, true);
+  String s = gPrefs.getString(K_TOKEN, "");
+  gPrefs.end();
+  strlcpy(gDevToken, s.c_str(), sizeof(gDevToken));
+}
+static void tokenSave(const char* tok) {
+  gPrefs.begin(NVS_NS, false);
+  gPrefs.putString(K_TOKEN, tok);
+  gPrefs.end();
+  strlcpy(gDevToken, tok, sizeof(gDevToken));
+}
+static void tokenClear() {
+  gPrefs.begin(NVS_NS, false);
+  gPrefs.remove(K_TOKEN);
+  gPrefs.end();
+  gDevToken[0] = 0;
+}
+static bool badgePaired() { return gDevToken[0] != 0; }
+
+// ---- pipeline cache ---------------------------------------------------------
+// Cheap CRC32 (bitwise, no table — this runs a few times a day on ~1.2 KB, so
+// the 1 KB lookup table would cost more flash than the cycles are worth).
+static uint32_t crc32(const uint8_t* p, size_t n) {
+  uint32_t c = 0xFFFFFFFFu;
+  for (size_t i = 0; i < n; ++i) {
+    c ^= p[i];
+    for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1)));
+  }
+  return ~c;
+}
+static uint32_t gPipeCrc = 0;
+
+static void pipeLoad() {
+  gPrefs.begin(NVS_NS, true);
+  size_t got = gPrefs.getBytes(K_PIPE, &gPipe, sizeof(gPipe));
+  gPrefs.end();
+  // Reject anything that isn't exactly our current layout. A short read, a
+  // stale version or a wiped NVS all land here and leave an empty cache, which
+  // the screen renders as "no tasks yet" rather than as garbage.
+  if (got != sizeof(gPipe) || gPipe.magic != PIPE_MAGIC || gPipe.version != PIPE_VERSION) {
+    memset(&gPipe, 0, sizeof(gPipe));
+    gPipe.magic = PIPE_MAGIC;
+    gPipe.version = PIPE_VERSION;
+  }
+  if (gPipe.n > PIPE_MAX) gPipe.n = PIPE_MAX;   // belt and braces before it indexes anything
+  gPipeCrc = crc32((const uint8_t*)&gPipe, sizeof(gPipe));
+}
+static void pipeSave() {
+  // NVS endurance insurance. Most syncs return the same list, and a flash write
+  // per sync would be pure wear for no change.
+  uint32_t c = crc32((const uint8_t*)&gPipe, sizeof(gPipe));
+  if (c == gPipeCrc) return;
+  gPrefs.begin(NVS_NS, false);
+  gPrefs.putBytes(K_PIPE, &gPipe, sizeof(gPipe));
+  gPrefs.putULong(K_SYNCAT, gPipe.syncedAt);
+  gPrefs.end();
+  gPipeCrc = c;
+}
+
+// ===========================================================================
+//  RADIO  (WiFi on demand: NTP clock sync + OTA)
+// ===========================================================================
+//  ⚠ The biggest power risk on this board. ESP32-S3 TX peaks around 350 mA, and
+//  this rail already browned out on e-paper refreshes alone. So: TX power is
+//  turned down, modem sleep is on, we never refresh the panel while associating,
+//  and the whole screen is gated on a healthy cell (or USB). Expect that on a
+//  50 mAh cell WiFi may only work while charging — which is fine, since NTP and
+//  OTA both happen at a desk.
+static const float    RADIO_MIN_V  = 3.85f;
+static const uint32_t RADIO_MAX_MS = 5UL * 60UL * 1000UL;   // hard session cap
+// The setup portal gets a longer, IDLE-based window instead. A 5-minute total cap
+// is fine for "connect, sync, disconnect", but it is actively hostile during first
+// setup: someone reading instructions off the screen, unlocking their phone,
+// scanning, hunting for their network and typing a long password can easily pass
+// five minutes — and the hotspot vanishing mid-password is the worst possible
+// moment to fail. Every portal request resets this, so it only fires once the user
+// has genuinely stopped.
+static const uint32_t PORTAL_IDLE_MS = 10UL * 60UL * 1000UL;
+static const uint32_t PORTAL_MAX_MS  = 20UL * 60UL * 1000UL;   // absolute ceiling
+static uint32_t gPortalStart = 0;
+static uint32_t gRadioSince = 0;
+static bool     gOtaArmed = false;
+static int      gOtaPct = -1;
+static char     gNetMsg[40] = "";
+
+enum TimeQuality : uint8_t { TQ_NONE, TQ_STALE, TQ_SYNCED };
+static TimeQuality gTimeQ = TQ_NONE;
+static int16_t sTzMin = 0, sDst = 0, sH24 = 1;   // settings-backed
+
+// ---- credentials ------------------------------------------------------------
+//  Priority: NVS (set on-device via the setup portal) > secrets.h (developer
+//  fallback) > none. The portal is the path a normal user takes; nobody should
+//  have to edit a header and reflash to join a network.
+static char gWifiSsid[33] = "";
+static char gWifiPass[65] = "";
+
+static void wifiCredsLoad() {
+  gPrefs.begin(NVS_NS, true);
+  String s = gPrefs.getString("wifi_ssid", "");
+  String p = gPrefs.getString("wifi_pass", "");
+  gPrefs.end();
+  if (s.length()) {
+    strlcpy(gWifiSsid, s.c_str(), sizeof(gWifiSsid));
+    strlcpy(gWifiPass, p.c_str(), sizeof(gWifiPass));
+  } else {                                   // compile-time fallback
+    strlcpy(gWifiSsid, WIFI_SSID, sizeof(gWifiSsid));
+    strlcpy(gWifiPass, WIFI_PASS, sizeof(gWifiPass));
+  }
+}
+static void wifiCredsSave(const char* ssid, const char* pass) {
+  gPrefs.begin(NVS_NS, false);
+  gPrefs.putString("wifi_ssid", ssid);
+  gPrefs.putString("wifi_pass", pass);
+  gPrefs.end();
+  strlcpy(gWifiSsid, ssid, sizeof(gWifiSsid));
+  strlcpy(gWifiPass, pass, sizeof(gWifiPass));
+}
+static void wifiCredsClear() {
+  gPrefs.begin(NVS_NS, false);
+  gPrefs.remove("wifi_ssid");
+  gPrefs.remove("wifi_pass");
+  gPrefs.end();
+  gWifiSsid[0] = 0; gWifiPass[0] = 0;
+}
+
+static bool radioConfigured() { return gWifiSsid[0] != 0; }
+static bool radioAllowed()    { return gCharging || gVbat > RADIO_MIN_V; }
+
+static void webBegin(bool captive);   // fwd: defined with the portal, below
+static void webEnd();
+
+// withWeb=false is for the sync path. radioBegin normally mounts a WebServer,
+// HTTPUpdateServer and mDNS, which together cost roughly 35 KB of heap — heap a
+// TLS handshake needs, on a part with no PSRAM. It would also put a
+// firmware-upload endpoint on the network for the duration of a sync, which
+// nobody asked for.
+// The AP's stated reason for refusing or dropping us. This is the single most
+// useful WiFi diagnostic on this part: WL_status only ever says "disconnected",
+// while the reason separates a wrong password from an AP that was never there.
+static uint8_t gWifiReason = 0;
+
+static const char* wlStatusName(int s) {
+  switch (s) {
+    case WL_IDLE_STATUS:     return "idle";
+    case WL_NO_SSID_AVAIL:   return "no SSID available";
+    case WL_SCAN_COMPLETED:  return "scan completed";
+    case WL_CONNECTED:       return "connected";
+    case WL_CONNECT_FAILED:  return "connect failed";
+    case WL_CONNECTION_LOST: return "connection lost";
+    case WL_DISCONNECTED:    return "disconnected";
+    default:                 return "?";
+  }
+}
+static const char* wifiReasonName(uint8_t r) {
+  switch (r) {
+    case WIFI_REASON_AUTH_EXPIRE:        return "auth expired";
+    case WIFI_REASON_AUTH_LEAVE:         return "auth leave";
+    case WIFI_REASON_ASSOC_EXPIRE:       return "assoc expired";
+    case WIFI_REASON_NOT_AUTHED:         return "not authenticated";
+    case WIFI_REASON_NOT_ASSOCED:        return "not associated";
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT: return "WRONG PASSWORD (4-way handshake timeout)";
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:  return "WRONG PASSWORD (handshake timeout)";
+    case WIFI_REASON_NO_AP_FOUND:        return "NO AP FOUND (wrong SSID, or 5GHz-only)";
+    case WIFI_REASON_AUTH_FAIL:          return "AUTH FAILED (wrong password)";
+    case WIFI_REASON_ASSOC_FAIL:         return "association failed";
+    case WIFI_REASON_BEACON_TIMEOUT:     return "beacon timeout (out of range)";
+    case WIFI_REASON_CONNECTION_FAIL:    return "connection failed";
+    case 0:                              return "none recorded";
+    default:                             return "see esp_wifi_types.h";
+  }
+}
+static void wifiOnEvent(WiFiEvent_t ev, WiFiEventInfo_t info) {
+  if (ev == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
+    gWifiReason = info.wifi_sta_disconnected.reason;
+}
+
+// Runs only after a failed join, because it costs ~2 s of radio. Answers the
+// one question the reason code cannot: is the network actually on the air and
+// within reach of this antenna?
+static void wifiDiagnose() {
+  LOGT("[wifi]", "diagnosing - scanning...");
+  int n = WiFi.scanNetworks(/*async=*/ false, /*show_hidden=*/ true);
+  if (n <= 0) {
+    LOGT("[wifi]", "  scan returned %d. No 2.4GHz networks at all is unusual -", n);
+    LOGT("[wifi]", "  suspect the antenna or a radio left in a bad state.");
+    return;
+  }
+  bool found = false;
+  for (int i = 0; i < n; ++i) {
+    if (WiFi.SSID(i) != gWifiSsid) continue;
+    found = true;
+    LOGT("[wifi]", "  target IS visible: rssi=%ddBm ch=%d enc=%d%s",
+         (int)WiFi.RSSI(i), WiFi.channel(i), (int)WiFi.encryptionType(i),
+         WiFi.RSSI(i) < -80 ? "  <-- very weak" : "");
+    LOGT("[wifi]", "  so the SSID is right; a failure here is the password or the AP.");
+  }
+  if (!found) {
+    LOGT("[wifi]", "  \"%s\" NOT among %d visible networks.", gWifiSsid, n);
+    LOGT("[wifi]", "  This radio is 2.4GHz ONLY - a 5GHz-only SSID, or a band-steered");
+    LOGT("[wifi]", "  router handing this band a different name, never appears here.");
+    for (int i = 0; i < n && i < 12; ++i)
+      LOGT("[wifi]", "    seen: %-24s %4ddBm ch%-2d enc=%d",
+           WiFi.SSID(i).c_str(), (int)WiFi.RSSI(i), WiFi.channel(i),
+           (int)WiFi.encryptionType(i));
+    if (n > 12) LOGT("[wifi]", "    ... and %d more", n - 12);
+  }
+  WiFi.scanDelete();
+}
+
+static bool radioBegin(uint32_t timeoutMs = 15000, bool withWeb = true) {
+  if (gRadioUp) return true;
+  if (!radioConfigured()) {
+    LOGT("[wifi]", "refused: no SSID stored (Tools > Wi-Fi Setup, or secrets.h)");
+    snprintf(gNetMsg, sizeof(gNetMsg), "No secrets.h"); return false;
+  }
+  battRead();                              // last trustworthy reading before ADC2 goes away
+  if (!radioAllowed()) {
+    LOGT("[wifi]", "refused: vbat=%.2fV below %.2fV and not charging", gVbat, RADIO_MIN_V);
+    snprintf(gNetMsg, sizeof(gNetMsg), "Battery too low - plug in USB"); return false;
+  }
+  LOGT("[wifi]", "connecting ssid=\"%s\" (pass %u chars) timeout=%lums vbat=%.2fV heap=%u",
+       gWifiSsid, (unsigned)strlen(gWifiPass), (unsigned long)timeoutMs,
+       gVbat, (unsigned)ESP.getFreeHeap());
+
+  gRadioUp = true; gBattStale = true;      // set BEFORE begin so battRead() backs off
+  gWifiReason = 0;
+  static bool handlerInstalled = false;
+  if (!handlerInstalled) { WiFi.onEvent(wifiOnEvent); handlerInstalled = true; }
+  WiFi.persistent(false);                  // don't wear flash rewriting the same creds
+  WiFi.mode(WIFI_STA);
+  // Modem sleep is a power win between beacons but it slows — and on a marginal
+  // link sometimes defeats — the association itself. Associate awake, then sleep.
+  WiFi.setSleep(false);
+  WiFi.begin(gWifiSsid, gWifiPass);
+  uint32_t t0 = millis();
+  int st = WiFi.status(), lastSt = -1;
+  while (st != WL_CONNECTED && millis() - t0 < timeoutMs) {
+    if (st != lastSt) { LOGT("[wifi]", "  status=%d %s", st, wlStatusName(st)); lastSt = st; }
+    delay(100);
+    st = WiFi.status();
+  }
+  if (st != WL_CONNECTED) {
+    LOGT("[wifi]", "FAILED after %lums: status=%d %s | AP reason=%u %s",
+         (unsigned long)(millis() - t0), st, wlStatusName(st),
+         gWifiReason, wifiReasonName(gWifiReason));
+    wifiDiagnose();
+    WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+    gRadioUp = false; gBattStale = false; gVbatPrev = 0; battRead();
+    // Put the reason on the glass too — "Connect failed" told the user nothing
+    // they could act on, and the reason is the whole diagnosis.
+    if (gWifiReason == WIFI_REASON_NO_AP_FOUND)
+      snprintf(gNetMsg, sizeof(gNetMsg), "Network not found");
+    else if (gWifiReason == WIFI_REASON_AUTH_FAIL ||
+             gWifiReason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+             gWifiReason == WIFI_REASON_HANDSHAKE_TIMEOUT)
+      snprintf(gNetMsg, sizeof(gNetMsg), "Wrong password");
+    else
+      snprintf(gNetMsg, sizeof(gNetMsg), "Connect failed (%u)", gWifiReason);
+    return false;
+  }
+  // Associated. Now trade a little range back for battery: modem sleep between
+  // beacons, and a lower TX peak on a rail that browns out under e-paper.
+  WiFi.setSleep(true);
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+  LOGT("[wifi]", "OK in %lums ip=%s rssi=%ddBm ch=%d heap=%u",
+       (unsigned long)(millis() - t0), WiFi.localIP().toString().c_str(),
+       (int)WiFi.RSSI(), WiFi.channel(), (unsigned)ESP.getFreeHeap());
+  gRadioSince = millis();
+  // For a user-facing session, bring the web server up with the link: /update is
+  // the whole point of having WiFi for a normal user, and mDNS gives them a name
+  // instead of an IP. A sync skips both — see the note on the signature.
+  if (withWeb) {
+    webBegin(/*captive=*/ false);
+    MDNS.begin(OTA_HOST);
+    MDNS.addService("http", "tcp", 80);
+  }
+  snprintf(gNetMsg, sizeof(gNetMsg), "%s", WiFi.localIP().toString().c_str());
+  return true;
+}
+static void radioEnd() {
+  if (gOtaArmed) { ArduinoOTA.end(); gOtaArmed = false; }
+  webEnd();
+  MDNS.end();
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  gRadioUp = false;
+  // Removing the radio load makes the rail rebound; without clearing the history
+  // that rise would be misread as "charging".
+  gVbatPrev = 0; gBattStale = false;
+  battRead();
+  snprintf(gNetMsg, sizeof(gNetMsg), "Radio off");
+}
+// NTP -> UTC in the ESP32's internal RTC. That survives light sleep but not a
+// power cycle, so the epoch is also mirrored into NVS to degrade gracefully.
+static bool ntpSync(uint32_t timeoutMs = 12000) {
+  if (!gRadioUp) return false;
+  configTime(0, 0, "pool.ntp.org", "time.google.com");   // store UTC, offset at display time
+  uint32_t t0 = millis();
+  while (millis() - t0 < timeoutMs) {
+    time_t now = time(nullptr);
+    if (now > 1700000000) {                              // sanity: later than Nov 2023
+      gTimeQ = TQ_SYNCED;
+      gPrefs.begin(NVS_NS, false); gPrefs.putULong("epoch", (uint32_t)now); gPrefs.end();
+      snprintf(gNetMsg, sizeof(gNetMsg), "Time synced");
+      return true;
+    }
+    delay(200);
+  }
+  snprintf(gNetMsg, sizeof(gNetMsg), "NTP timeout");
+  return false;
+}
+// Restore the last known epoch at boot. It's stale by however long the badge was
+// off, so it is flagged TQ_STALE rather than presented as accurate.
+static void timeRestore() {
+  gPrefs.begin(NVS_NS, true);
+  uint32_t e = gPrefs.getULong("epoch", 0);
+  gPrefs.end();
+  if (e > 1700000000) {
+    struct timeval tv = { (time_t)e, 0 };
+    settimeofday(&tv, nullptr);
+    gTimeQ = TQ_STALE;
+  }
+}
+static void localNow(struct tm& out) {
+  time_t t = time(nullptr) + (time_t)sTzMin * 60 + (sDst ? 3600 : 0);
+  gmtime_r(&t, &out);                                    // offset already applied
+}
+
+// ===========================================================================
+//  DASHBOARD SYNC  (tasks in, telemetry out — one TLS round trip)
+// ===========================================================================
+//  One request carries both directions. That is not tidiness: every extra round
+//  trip is another TLS handshake on a 50 mAh cell whose rail already browns out
+//  on e-paper refreshes, so the protocol is shaped around minimising radio time.
+//
+//  The wire format is line-oriented ASCII rather than JSON — see lib/badge/wire.ts
+//  on the server for the full rationale. Short version: a JSON parser
+//  heap-allocates while mbedTLS is holding a 16 KB record buffer, and a
+//  strtok-style walk over a static buffer has a provable ceiling.
+#ifndef BADGE_API_ORIGIN
+#define BADGE_API_ORIGIN "https://onetaplabs.com"
+#endif
+
+enum SyncResult : uint8_t { SY_OK, SY_NOTPAIRED, SY_NOWIFI, SY_LOWBAT, SY_NOTIME,
+                            SY_TLS, SY_AUTH, SY_SERVER, SY_BADFMT };
+static SyncResult gLastSync = SY_OK;
+static bool       gSyncBusy = false;
+
+// ---- live sync progress -----------------------------------------------------
+// badgeSync() blocks for 5-10 s: WiFi association, a TLS handshake and a round
+// trip. Without feedback the panel simply sits there, which on e-paper is
+// indistinguishable from a crash — there is no spinner, no backlight flicker,
+// nothing that says the thing is working. These carry what it is doing right now
+// to drawSync().
+static const uint8_t SYNC_STEPS = 3;
+static uint8_t gSyncStepN = 0;              // 1..SYNC_STEPS, 0 = idle
+static char    gSyncStepLbl[28] = "";
+static char    gSyncStepDet[44] = "";
+static bool    gSyncFailed = false;         // final step drew an error, not a result
+// Static, not heap: allocating 2 KB while mbedTLS holds its record buffers is
+// exactly the fragmentation to avoid on a part with no PSRAM.
+static char       gSyncBuf[2048];
+static const uint32_t SYNC_STALE_S   = 6UL * 3600UL;   // how old before auto-sync bothers
+static const uint32_t SYNC_BACKOFF_S = 30UL * 60UL;    // after a failure
+
+// Is the cached list old enough to be worth spending radio time on? Also honours
+// a backoff written on failure, so a server outage doesn't cost a 15-second
+// radio session on every single boot.
+// ---- the pending firmware-update report -------------------------------------
+// Written by the OTA path, read by the sync path. Kept up here, next to the
+// other NVS accessors, because syncStale() below has to know about it.
+static char gOtaReport[72] = "";      // "" = nothing to report
+
+static void otaReportLoad() {
+  gPrefs.begin(NVS_NS, true);
+  String s = gPrefs.getString(K_OTAREP, "");
+  gPrefs.end();
+  strlcpy(gOtaReport, s.c_str(), sizeof(gOtaReport));
+}
+static void otaReportSave(const char* rep) {
+  gPrefs.begin(NVS_NS, false);
+  gPrefs.putString(K_OTAREP, rep);
+  gPrefs.end();
+  strlcpy(gOtaReport, rep, sizeof(gOtaReport));
+}
+static void otaReportClear() {
+  gPrefs.begin(NVS_NS, false);
+  if (gPrefs.isKey(K_OTAREP)) gPrefs.remove(K_OTAREP);
+  gPrefs.end();
+  gOtaReport[0] = 0;
+}
+static bool otaReportPending() { return gOtaReport[0] != 0; }
+
+static bool syncStale() {
+  if (gTimeQ == TQ_NONE) return true;                  // no clock: can't tell, so try
+  time_t now = time(nullptr);
+  gPrefs.begin(NVS_NS, true);
+  uint32_t next = gPrefs.getULong(K_NEXTTRY, 0);
+  gPrefs.end();
+  // The backoff comes FIRST, ahead of the update-report check below. Putting
+  // the report first would look reasonable and would be a battery bug: a server
+  // outage means every sync fails, the report is never delivered, and a badge
+  // that always has something to say would spend a 15-second radio session on
+  // every single boot for as long as the outage lasted.
+  if (next && (uint32_t)now < next) return false;      // still backing off
+  // An update outcome is worth a radio session on its own. Without this a
+  // success would sit unreported until the cache aged out six hours later, and
+  // a FAILURE — the case somebody actually needs to see — longer still.
+  if (otaReportPending()) return true;
+  if (!gPipe.syncedAt) return true;
+  return (uint32_t)now - gPipe.syncedAt > SYNC_STALE_S;
+}
+static void syncBackoff() {
+  if (gTimeQ == TQ_NONE) return;
+  gPrefs.begin(NVS_NS, false);
+  gPrefs.putULong(K_NEXTTRY, (uint32_t)time(nullptr) + SYNC_BACKOFF_S);
+  gPrefs.end();
+}
+static void syncBackoffClear() {
+  gPrefs.begin(NVS_NS, false);
+  // Clearing a backoff that was never set is the normal case — every successful
+  // sync does it. remove() logs an ESP_ERR_NVS_NOT_FOUND at error level, which
+  // put a scary red line in the serial capture right after "sync OK".
+  if (gPrefs.isKey(K_NEXTTRY)) gPrefs.remove(K_NEXTTRY);
+  gPrefs.end();
+}
+
+// TLS certificate validation needs a plausible wall clock, and this board has no
+// RTC chip. A certificate is valid for ~90 days, so the epoch timeRestore() pulls
+// out of NVS is easily good enough — only a completely unset clock forces an NTP
+// round trip. The sync response's `S` line then sets the clock properly, so it
+// gets better every time the badge syncs.
+static bool tlsClockOk() {
+  if (gTimeQ != TQ_NONE) return true;
+  return ntpSync(10000);
+}
+
+// The single TLS call site.
+static int httpPostText(const char* path, const char* body, char* out, size_t outN) {
+  if (!gRadioUp) return -1;
+  // Heap-allocated so the client object and the whole mbedTLS session are
+  // released the moment the call ends. Two of these alive at once would not fit.
+  WiFiClientSecure* tls = new WiFiClientSecure();
+  if (!tls) return -2;
+#ifdef BADGE_TLS_INSECURE
+  tls->setInsecure();                       // bring-up only; see platformio.ini
+#else
+  tls->setCACert(ONETAP_ROOT_CA);
+#endif
+  tls->setHandshakeTimeout(12);
+
+  HTTPClient http;
+  http.setReuse(false);
+  http.setTimeout(10000);
+  char url[160];
+  snprintf(url, sizeof(url), "%s%s", BADGE_API_ORIGIN, path);
+  if (!http.begin(*tls, url)) { delete tls; return -3; }
+  http.addHeader("Content-Type", "text/plain");
+  http.addHeader("Accept", "text/plain");
+  http.addHeader("Accept-Encoding", "identity");   // never negotiate gzip
+  http.addHeader("Connection", "close");
+  http.addHeader("User-Agent", "OnetapBadge/1 (" FW_VERSION ")");
+  if (gDevToken[0]) {
+    char a[96];
+    snprintf(a, sizeof(a), "Bearer %s", gDevToken);
+    http.addHeader("Authorization", a);
+  }
+
+  // Redirects are NOT followed — a 3xx from this API always means we are talking
+  // to the wrong thing (an SSO wall, a stale host, a rewrite), and quietly
+  // following it would turn that into an unparseable body instead of a clear
+  // failure. Capture Location so the log can name what intercepted us.
+  static const char* kCollect[] = { "Location" };
+  http.collectHeaders(kCollect, 1);
+
+  LOGT("[http]", "POST %s  (%u B up)", url, (unsigned)strlen(body));
+  logBody("  >", body);
+
+  uint32_t t0 = millis();
+  int code = http.POST((uint8_t*)body, strlen(body));
+  out[0] = 0;
+  if (code > 0) {
+    int len = http.getSize();
+    if (len >= 0 && len < (int)outN) {
+      // Content-Length known: read the raw stream, cheapest path.
+      int got = http.getStreamPtr()->readBytes(out, len);
+      out[got > 0 ? got : 0] = 0;
+    } else if (len < 0) {
+      // CHUNKED. Vercel does this — verified against the live dev server. Reading
+      // the raw stream here would splice chunk-size framing bytes into the
+      // payload and produce silent garbage, so let HTTPClient de-frame it.
+      String s = http.getString();
+      strlcpy(out, s.c_str(), outN);
+    } else {
+      LOGT("[http]", "  response %d B exceeds the %u B buffer - refusing to truncate",
+           len, (unsigned)outN);
+      code = -4;                            // larger than the buffer: refuse, don't truncate
+    }
+    LOGT("[http]", "  HTTP %d  %lums  clen=%d  read=%u  heap=%u",
+         code, (unsigned long)(millis() - t0), len,
+         (unsigned)strlen(out), (unsigned)ESP.getFreeHeap());
+    if (code >= 300 && code < 400) {
+      String loc = http.header("Location");
+      LOGT("[http]", "  REDIRECTED to: %s", loc.length() ? loc.c_str() : "<no Location>");
+      if (loc.indexOf("vercel.com/sso") >= 0 || loc.indexOf("/sso-api") >= 0) {
+        LOGT("[http]", "  That is Vercel Deployment Protection. This origin is a");
+        LOGT("[http]", "  PROTECTED PREVIEW - a badge can never satisfy an SSO login.");
+        LOGT("[http]", "  Build against production, or turn Require Log In off.");
+      } else {
+        LOGT("[http]", "  Redirects are not followed: a 3xx here means the origin is");
+        LOGT("[http]", "  not the API (wrong host, auth wall, or a rewrite).");
+      }
+    }
+    if (code != -4) logBody("  <", out);
+  } else {
+    // A negative code never came from the server — it is DNS, TCP, or TLS. The
+    // screen used to call all of these "Server error", which sent people looking
+    // in exactly the wrong place.
+    char err[128] = "";
+    tls->lastError(err, sizeof(err));
+    LOGT("[http]", "  TRANSPORT FAILED code=%d (%s) after %lums heap=%u",
+         code, HTTPClient::errorToString(code).c_str(),
+         (unsigned long)(millis() - t0), (unsigned)ESP.getFreeHeap());
+    if (err[0]) LOGT("[http]", "  mbedtls: %s", err);
+#ifdef BADGE_TLS_INSECURE
+    LOGT("[http]", "  (built with BADGE_TLS_INSECURE - certificates are NOT checked,");
+    LOGT("[http]", "   so this is DNS, routing or the host being unreachable.)");
+#else
+    LOGT("[http]", "  (certificates ARE pinned. If the insecure env works and this");
+    LOGT("[http]", "   does not, the chain changed - see include/onetap_root_ca.h.)");
+#endif
+  }
+  http.end();
+  delete tls;
+  return code;
+}
+
+// Adopt the server's clock. This is why the badge's time gets better with use
+// rather than drifting — and it is also what keeps TLS validation working, since
+// there is no RTC chip and a deep-sleep wake is a cold boot.
+//
+// The floor is a sanity check, not a policy: anything below it is a server that
+// sent nonsense or a line we misparsed, and a wildly wrong clock breaks
+// certificate validation far more thoroughly than a stale one does.
+static void timeAdopt(uint32_t epoch) {
+  if (epoch <= 1700000000UL) return;
+  struct timeval tv = { (time_t)epoch, 0 };
+  settimeofday(&tv, nullptr);
+  gTimeQ = TQ_SYNCED;
+  gPrefs.begin(NVS_NS, false);
+  gPrefs.putULong("epoch", epoch);
+  gPrefs.end();
+}
+
+// Parse a sync/confirm response into the cache. Validates the WHOLE body before
+// touching gPipe, so a truncated response can never half-overwrite a good list.
+static bool pipeParse(const char* body, bool tasksExpected) {
+  if (strncmp(body, "V1\n", 3) != 0) return false;
+  size_t len = strlen(body);
+  // Must end with a "." line. Its absence is exactly how truncation shows up.
+  bool terminated = (len >= 2 && body[len - 1] == '\n' && body[len - 2] == '.' &&
+                     (len == 2 || body[len - 3] == '\n'));
+  if (!terminated) return false;
+
+  char name[40] = "", title[40] = "", bid[20] = "";
+  uint32_t epoch = 0;
+  int total = -1, sent = -1;
+
+  PipeCache next = {};
+  next.magic = PIPE_MAGIC;
+  next.version = PIPE_VERSION;
+
+  // strtok_r over a scratch copy — body is const and we need it intact on failure.
+  static char scratch[sizeof(gSyncBuf)];
+  strlcpy(scratch, body, sizeof(scratch));
+  char* save = nullptr;
+  for (char* line = strtok_r(scratch, "\n", &save); line; line = strtok_r(nullptr, "\n", &save)) {
+    if (line[0] == '.' && line[1] == 0) break;
+    if (line[0] == 'V') continue;
+    char tag = line[0];
+    if (line[1] != ' ') continue;
+    char* v = line + 2;
+    switch (tag) {
+      case 'S': epoch = (uint32_t)strtoul(v, nullptr, 10); break;
+      case 'U': strlcpy(name,  v, sizeof(name));  break;
+      case 'R': strlcpy(title, v, sizeof(title)); break;
+      case 'I': strlcpy(bid,   v, sizeof(bid));   break;
+      case 'N': {
+        char* sp = strchr(v, ' ');
+        total = (int)strtol(v, nullptr, 10);
+        sent  = sp ? (int)strtol(sp + 1, nullptr, 10) : 0;
+        break;
+      }
+      case 'T': {
+        if (next.n >= PIPE_MAX) break;                 // server over-sent; cap, don't overrun
+        PipeTask& t = next.t[next.n];
+        // Exactly six pipe-separated fields: id|due|status|prio|project|title.
+        char* f[6] = {nullptr};
+        int nf = 0;
+        f[nf++] = v;
+        for (char* p = v; *p && nf < 6; ++p) if (*p == '|') { *p = 0; f[nf++] = p + 1; }
+        if (nf != 6) break;                            // malformed row: skip it, keep the rest
+        strlcpy(t.id, f[0], sizeof(t.id));
+        t.due    = (f[1][0] == '-') ? 0 : (uint16_t)strtoul(f[1], nullptr, 10);
+        t.status = (uint8_t)strtoul(f[2], nullptr, 10);
+        t.prio   = (uint8_t)strtoul(f[3], nullptr, 10);
+        strlcpy(t.project, f[4], sizeof(t.project));
+        strlcpy(t.title,   f[5], sizeof(t.title));
+        next.n++;
+        break;
+      }
+      default: break;                                  // unknown tag: forward compatible
+    }
+  }
+
+  timeAdopt(epoch);
+  if (name[0] || title[0] || bid[0]) identitySave(name, title, bid);
+
+  if (!tasksExpected) return true;                     // /pair/confirm carries identity only
+  if (total < 0 || sent < 0) return false;             // a sync without an N line is malformed
+  if (sent != next.n) return false;                    // claimed count != rows delivered
+
+  next.total    = (uint16_t)total;
+  next.syncedAt = epoch ? epoch : (uint32_t)time(nullptr);
+  gPipe = next;
+  gPipeSel = 0;
+  gPipeView.sel = gPipeView.top = 0;
+  pipeSave();
+  return true;
+}
+
+static void syncMsgFor(SyncResult r) {
+  switch (r) {
+    case SY_OK:        snprintf(gSyncMsg, sizeof(gSyncMsg), "Synced"); break;
+    case SY_NOTPAIRED: snprintf(gSyncMsg, sizeof(gSyncMsg), "Not paired"); break;
+    case SY_NOWIFI:    snprintf(gSyncMsg, sizeof(gSyncMsg), "No network"); break;
+    case SY_LOWBAT:    snprintf(gSyncMsg, sizeof(gSyncMsg), "Low battery - plug in"); break;
+    case SY_NOTIME:    snprintf(gSyncMsg, sizeof(gSyncMsg), "Clock not set"); break;
+    case SY_TLS:       snprintf(gSyncMsg, sizeof(gSyncMsg), "No internet"); break;
+    case SY_AUTH:      snprintf(gSyncMsg, sizeof(gSyncMsg), "Pairing revoked"); break;
+    case SY_SERVER:    snprintf(gSyncMsg, sizeof(gSyncMsg), "Server error"); break;
+    case SY_BADFMT:    snprintf(gSyncMsg, sizeof(gSyncMsg), "Bad response"); break;
+  }
+}
+
+// Publish a progress step and commit it to glass.
+//
+// A whole-screen FAST partial (~0.5 s, no flashing) rather than renderUI()'s
+// 1.7 s full refresh: three of those during one sync would cost more time than
+// the sync itself, and each full refresh is a current spike on a rail that
+// already browns out. FULL_EVERY is 4 and a sync spends 3, so the de-ghost
+// never lands mid-sync either.
+//
+// Silently does nothing unless the sync screen is up, so the auto-sync paths
+// (boot, charger) stay invisible exactly as before.
+static void syncStep(uint8_t n, const char* label, const char* detail) {
+  if (!label)  label  = "";
+  if (!detail) detail = "";
+  // Repainting an identical frame still costs ~0.5 s and a current spike, and
+  // doSyncUi deliberately pre-seeds step 1 with what badgeSync is about to set
+  // so the first frame is already correct. Without this that would redraw twice.
+  if (n == gSyncStepN && !strcmp(label, gSyncStepLbl) && !strcmp(detail, gSyncStepDet))
+    return;
+  gSyncStepN = n;
+  strlcpy(gSyncStepLbl, label,  sizeof(gSyncStepLbl));
+  strlcpy(gSyncStepDet, detail, sizeof(gSyncStepDet));
+  LOGT("[sync]", "  step %u/%u: %s%s%s", n, SYNC_STEPS, gSyncStepLbl,
+       gSyncStepDet[0] ? " - " : "", gSyncStepDet);
+  if (gState == ST_SYNC) renderGame();      // generic whole-screen fast partial
+}
+
+// BADGE_API_ORIGIN with the scheme stripped — "onetaplabs.com" reads as a place
+// the badge is talking to; "https://onetaplabs.com" reads as a URL and eats the
+// width the SSID needs.
+static const char* apiHost() {
+  const char* h = BADGE_API_ORIGIN;
+  const char* p = strstr(h, "://");
+  return p ? p + 3 : h;
+}
+
+// Ordering in here is load-bearing; the comments say which parts and why.
+static SyncResult badgeSync() {
+  LOGT("[sync]", "begin");
+  if (!badgePaired())     { LOGT("[sync]", "  not paired - nothing to do"); return SY_NOTPAIRED; }
+  if (!radioConfigured()) { LOGT("[sync]", "  no SSID stored");             return SY_NOWIFI; }
+
+  // Last trustworthy battery reading: ADC2 dies SILENTLY the moment WiFi comes
+  // up, so the telemetry has to be sampled before association, not after.
+  battRead();
+  if (!radioAllowed())    return SY_LOWBAT;
+
+  char body[352];
+  // `sv` is the machine-readable version; `fw` stays for display. `ota` is only
+  // present when the last update left something to report — see otaReportSave.
+  int n = snprintf(body, sizeof(body),
+      "v=1\nfw=%s\nsv=%s\nbat=%d\nmv=%d\nchg=%d\nup=%lu\nrst=%s\nfree=%u\n",
+      FW_VERSION, FW_SEMVER, gPct, (int)(gVbat * 1000.0f + 0.5f), gCharging ? 1 : 0,
+      (unsigned long)(millis() / 1000), gResetReason, (unsigned)ESP.getFreeHeap());
+  if (n > 0 && n < (int)sizeof(body) && otaReportPending()) {
+    n += snprintf(body + n, sizeof(body) - (size_t)n, "ota=%s\n", gOtaReport);
+  }
+
+  // Painted BEFORE radioBegin blocks for up to 15 s, not after — the whole point
+  // is to cover the wait, and a message that appears once the wait is over is
+  // worse than none at all.
+  syncStep(1, "Joining Wi-Fi", gWifiSsid);
+  if (!radioBegin(15000, /*withWeb=*/ false)) return SY_NOWIFI;
+  if (n > 0 && n < (int)sizeof(body)) {
+    snprintf(body + n, sizeof(body) - (size_t)n, "rssi=%d\n", (int)WiFi.RSSI());
+  }
+
+  if (!tlsClockOk()) { radioEnd(); return SY_NOTIME; }
+
+  syncStep(2, "Fetching tasks", apiHost());
+  int code = httpPostText("/api/badge/sync", body, gSyncBuf, sizeof(gSyncBuf));
+  // A stale NVS clock is the usual cause of a first-attempt TLS failure, and it
+  // is cheap to rule out: force one NTP sync and retry exactly once.
+  if (code < 0 && gTimeQ != TQ_SYNCED && ntpSync(10000)) {
+    code = httpPostText("/api/badge/sync", body, gSyncBuf, sizeof(gSyncBuf));
+  }
+  radioEnd();                       // also resets gVbatPrev and re-reads the cell
+
+  if (code == 401 || code == 403) {
+    LOGT("[sync]", "  %d - pairing revoked server-side, clearing token", code);
+    tokenClear(); return SY_AUTH;
+  }
+  if (code <= 0)   { LOGT("[sync]", "  transport failure %d", code);  return SY_TLS; }
+  if (code != 200) { LOGT("[sync]", "  server returned %d", code);    return SY_SERVER; }
+  if (!pipeParse(gSyncBuf, /*tasksExpected=*/ true)) {
+    LOGT("[sync]", "  BAD FORMAT - cache left untouched (this is the safe path)");
+    return SY_BADFMT;
+  }
+  // Only now, on a response the server actually parsed, is the update report
+  // known to have landed. Clearing it any earlier would lose the one record of
+  // a failed update the moment a sync half-succeeded.
+  if (otaReportPending()) {
+    LOGT("[sync]", "  update report delivered: %s", gOtaReport);
+    otaReportClear();
+  }
+  LOGT("[sync]", "OK - %u of %u tasks cached", (unsigned)gPipe.n, (unsigned)gPipe.total);
+  return SY_OK;
+}
+
+// ===========================================================================
+//  FIRMWARE UPDATE OVER THE AIR  (Tools > Check for Update)
+// ===========================================================================
+//  Distinct from the two OTA paths that already exist here, and worth being
+//  clear about which is which:
+//
+//    ArduinoOTA (espota)  — push, from a laptop on the same LAN, for development
+//    /update (browser)    — push, from a phone, choose a .bin by hand
+//    this                 — PULL, from the dashboard, initiated on the badge
+//
+//  Only this one works for a badge that is not on a developer's desk, which is
+//  the whole point: the wearer presses four buttons and the badge fetches
+//  whatever the dashboard says is current.
+//
+//  On safety, since "OTA" and "brick" live in the same sentence for most people:
+//  the image is written to the INACTIVE app partition. The bootloader keeps
+//  running the current one until esp_ota_set_boot_partition flips otadata, which
+//  Update.end(true) does as its last act after the MD5 has already checked out.
+//  So a brownout, a dropped connection or a corrupt download costs a wasted
+//  radio session and nothing else — the badge reboots into exactly the firmware
+//  it was already running.
+//
+//  What is NOT protected: an image that flashes and verifies cleanly but crashes
+//  on boot. Arduino's bootloader does not enable rollback, so recovery from that
+//  is a USB reflash. That is why publish-firmware.mjs insists the image
+//  self-identify, and why you install a release on one badge before publishing
+//  it to the fleet.
+// ===========================================================================
+
+enum FwPhase : uint8_t { FW_IDLE, FW_CHECKING, FW_UPTODATE, FW_AVAILABLE,
+                         FW_INSTALLING, FW_DONE, FW_FAIL };
+static FwPhase  gFwPhase = FW_IDLE;
+static char     gFwMsg[48]   = "";      // why it failed / what it is doing
+static char     gFwVer[16]   = "";      // offered version, "1.5.0"
+static char     gFwLabel[34] = "";      // offered display string
+static char     gFwMd5[33]   = "";
+static char     gFwPath[72]  = "";
+static uint32_t gFwBytes     = 0;
+static const uint8_t FW_NOTE_MAX = 3;
+static char     gFwNotes[FW_NOTE_MAX][44];
+static uint8_t  gFwNoteN = 0;
+static uint8_t  gFwPct = 0, gFwNextPct = 0;
+
+// Writing an app partition is the heaviest sustained current the board ever
+// draws, and it is followed immediately by a reboot. Higher than RADIO_MIN_V
+// (3.85 V) would be defensible; lower would not. A charger satisfies it outright.
+static const float FW_MIN_V = 3.85f;
+// Percent between repaints. A partial refresh is ~0.5 s, so 25 buys four frames
+// across a download that takes five to fifteen seconds — enough that the bar
+// visibly moves, few enough that the screen is not what makes it slow.
+static const uint8_t FW_PCT_STEP = 25;
+
+static void fwFail(const char* msg) {
+  gFwPhase = FW_FAIL;
+  strlcpy(gFwMsg, msg, sizeof(gFwMsg));
+  LOGT("[ota]", "FAILED: %s", msg);
+}
+
+// Parse the check response. Same skeleton as pipeParse, including the `.`
+// terminator test — a truncated response here would otherwise hand the download
+// a wrong length or a wrong hash.
+static bool fwParseCheck(const char* body) {
+  if (strncmp(body, "V1\n", 3) != 0) return false;
+  size_t len = strlen(body);
+  bool terminated = (len >= 2 && body[len - 1] == '\n' && body[len - 2] == '.' &&
+                     (len == 2 || body[len - 3] == '\n'));
+  if (!terminated) return false;
+
+  char    ver[16] = "", label[34] = "", md5[33] = "", pathBuf[72] = "";
+  uint32_t bytes = 0;
+  uint32_t epoch = 0;
+  bool     noUpdate = false;
+  char     notes[FW_NOTE_MAX][44];
+  uint8_t  noteN = 0;
+  char     reason[40] = "";
+
+  static char scratch[1024];
+  strlcpy(scratch, body, sizeof(scratch));
+  char* save = nullptr;
+  for (char* line = strtok_r(scratch, "\n", &save); line; line = strtok_r(nullptr, "\n", &save)) {
+    if (line[0] == '.' && line[1] == 0) break;
+    if (line[0] == 'V') continue;
+    if (line[0] == 'N' && line[1] == 0) { noUpdate = true; continue; }
+    if (line[1] != ' ') continue;
+    const char* v = line + 2;
+    switch (line[0]) {
+      case 'S': epoch = (uint32_t)strtoul(v, nullptr, 10); break;
+      case 'U': strlcpy(ver,     v, sizeof(ver));     break;
+      case 'B': strlcpy(label,   v, sizeof(label));   break;
+      case 'Z': bytes = (uint32_t)strtoul(v, nullptr, 10); break;
+      case 'M': strlcpy(md5,     v, sizeof(md5));     break;
+      case 'P': strlcpy(pathBuf, v, sizeof(pathBuf)); break;
+      case 'X': strlcpy(reason,  v, sizeof(reason));  break;
+      case 'L': if (noteN < FW_NOTE_MAX) strlcpy(notes[noteN++], v, sizeof(notes[0])); break;
+      default:  break;
+    }
+  }
+
+  // Same free upgrade the sync path takes: the server's clock is better than
+  // ours, and TLS needs a plausible one.
+  timeAdopt(epoch);
+
+  if (reason[0]) { fwFail(reason); return true; }
+  if (noUpdate)  { gFwPhase = FW_UPTODATE; return true; }
+
+  // Every field is required. A partial offer is not something to act on: the
+  // md5 in particular is the only thing standing between a corrupt download and
+  // a reboot into it.
+  if (!ver[0] || !md5[0] || !pathBuf[0] || bytes == 0 || strlen(md5) != 32) {
+    fwFail("Incomplete offer");
+    return true;
+  }
+
+  strlcpy(gFwVer,   ver,     sizeof(gFwVer));
+  strlcpy(gFwLabel, label[0] ? label : ver, sizeof(gFwLabel));
+  strlcpy(gFwMd5,   md5,     sizeof(gFwMd5));
+  strlcpy(gFwPath,  pathBuf, sizeof(gFwPath));
+  gFwBytes = bytes;
+  gFwNoteN = noteN;
+  for (uint8_t i = 0; i < noteN; ++i) strlcpy(gFwNotes[i], notes[i], sizeof(gFwNotes[0]));
+  gFwPhase = FW_AVAILABLE;
+  LOGT("[ota]", "offered %s (%s) %u B md5=%s path=%s",
+       gFwVer, gFwLabel, (unsigned)gFwBytes, gFwMd5, gFwPath);
+  return true;
+}
+
+// Ask the dashboard what it has. Blocking, 5-15 s, same shape as badgeSync().
+static void otaCheck() {
+  LOGT("[ota]", "check: running %s", FW_SEMVER);
+  if (!badgePaired())     { fwFail("Not paired - Tools > Pair Badge"); return; }
+  if (!radioConfigured()) { fwFail("No network saved");                return; }
+
+  battRead();                       // before the radio takes ADC2 away
+  if (!radioAllowed())    { fwFail("Battery low - plug in");           return; }
+
+  char body[224];
+  snprintf(body, sizeof(body), "v=1\nfw=%s\nsv=%s\nbat=%d\nmv=%d\nchg=%d\nfree=%u\n",
+           FW_VERSION, FW_SEMVER, gPct, (int)(gVbat * 1000.0f + 0.5f),
+           gCharging ? 1 : 0, (unsigned)ESP.getFreeHeap());
+
+  gFwPhase = FW_CHECKING;
+  strlcpy(gFwMsg, "Joining Wi-Fi", sizeof(gFwMsg));
+  if (gState == ST_FWUP) renderGame();
+
+  if (!radioBegin(15000, /*withWeb=*/ false)) { fwFail(gNetMsg);  return; }
+  if (!tlsClockOk())                          { radioEnd(); fwFail("Clock not set"); return; }
+
+  strlcpy(gFwMsg, "Asking the dashboard", sizeof(gFwMsg));
+  if (gState == ST_FWUP) renderGame();
+
+  int code = httpPostText("/api/badge/ota/check", body, gSyncBuf, sizeof(gSyncBuf));
+  radioEnd();
+
+  if (code == 401 || code == 403) { tokenClear(); fwFail("Pairing revoked"); return; }
+  if (code <= 0)      { fwFail("No internet");        return; }
+  if (code != 200)    { char m[40]; snprintf(m, sizeof(m), "Server error %d", code); fwFail(m); return; }
+  if (!fwParseCheck(gSyncBuf)) { fwFail("Bad response"); return; }
+}
+
+// Update.writeStream calls this between 4 KB blocks. Throttled hard: repainting
+// per block would spend more time on the panel than on the download.
+static void otaProgress(size_t done, size_t total) {
+  if (!total) return;
+  uint8_t pct = (uint8_t)((uint64_t)done * 100ULL / (uint64_t)total);
+  if (pct < gFwNextPct && pct < 100) return;
+  gFwNextPct = (uint8_t)(pct + FW_PCT_STEP);
+  gFwPct = pct;
+  LOGT("[ota]", "  %u%%  (%u of %u B)  heap=%u",
+       pct, (unsigned)done, (unsigned)total, (unsigned)ESP.getFreeHeap());
+  if (gState == ST_FWUP) renderGame();
+}
+
+// Download the offered image into the inactive partition and reboot into it.
+// Returns only on failure — success ends in ESP.restart().
+static void otaInstall() {
+  if (gFwPhase != FW_AVAILABLE || !gFwBytes) return;
+
+  battRead();
+  // Not the same gate as radioAllowed(): this is minutes of radio plus a full
+  // partition erase and write, and it ends in a reboot. Being strict here costs
+  // a user one cable; being lax costs them a badge that reboots mid-write.
+  if (!gCharging && gVbat < FW_MIN_V) {
+    fwFail("Plug in USB to update"); return;
+  }
+
+  gFwPhase = FW_INSTALLING;
+  gFwPct = 0;
+  // Seeded to the first step, not to zero: the frame below already shows the bar
+  // at 0%, and letting the first progress callback repaint the same thing would
+  // spend half a second and a current spike saying nothing new.
+  gFwNextPct = FW_PCT_STEP;
+  strlcpy(gFwMsg, "Joining Wi-Fi", sizeof(gFwMsg));
+  if (gState == ST_FWUP) renderUI();     // one clean base frame before the bar
+
+  if (!radioBegin(20000, /*withWeb=*/ false)) { fwFail(gNetMsg); return; }
+  if (!tlsClockOk()) { radioEnd(); fwFail("Clock not set"); return; }
+
+  LOGT("[ota]", "installing %s: %u B from %s", gFwVer, (unsigned)gFwBytes, gFwPath);
+  strlcpy(gFwMsg, "Downloading", sizeof(gFwMsg));
+  if (gState == ST_FWUP) renderGame();
+
+  WiFiClientSecure* tls = new WiFiClientSecure();
+  if (!tls) { radioEnd(); fwFail("Out of memory"); return; }
+#ifdef BADGE_TLS_INSECURE
+  tls->setInsecure();
+#else
+  tls->setCACert(ONETAP_ROOT_CA);
+#endif
+  tls->setHandshakeTimeout(15);
+
+  HTTPClient http;
+  http.setReuse(false);
+  // Generous: this is one read after another for the whole image, and a stall
+  // on a marginal link should be ridden out rather than treated as an error.
+  http.setTimeout(20000);
+  // HTTP/1.0 on purpose. Chunked transfer-encoding is an HTTP/1.1 feature, and
+  // the body here goes straight into Update.writeStream() with no de-framing in
+  // between — chunk headers spliced into an app partition would flash cleanly,
+  // fail the MD5, and waste the whole download. Asking for 1.0 makes the server
+  // send a plain body. Update.begin() supplies the length, so nothing depends on
+  // Content-Length being present.
+  http.useHTTP10(true);
+
+  char url[192];
+  snprintf(url, sizeof(url), "%s%s", BADGE_API_ORIGIN, gFwPath);
+  bool ok = false;
+  char failMsg[48] = "";
+
+  if (!http.begin(*tls, url)) {
+    strlcpy(failMsg, "Bad update URL", sizeof(failMsg));
+  } else {
+    http.addHeader("Accept", "application/octet-stream");
+    http.addHeader("Accept-Encoding", "identity");
+    http.addHeader("Connection", "close");
+    http.addHeader("User-Agent", "OnetapBadge/1 (" FW_VERSION ")");
+    if (gDevToken[0]) {
+      char a[96];
+      snprintf(a, sizeof(a), "Bearer %s", gDevToken);
+      http.addHeader("Authorization", a);
+    }
+
+    uint32_t t0 = millis();
+    int code = http.GET();
+    int len = http.getSize();
+    LOGT("[ota]", "  HTTP %d  clen=%d  heap=%u", code, len, (unsigned)ESP.getFreeHeap());
+
+    if (code == 401 || code == 403) {
+      tokenClear();
+      strlcpy(failMsg, "Pairing revoked", sizeof(failMsg));
+    } else if (code != 200) {
+      snprintf(failMsg, sizeof(failMsg), code > 0 ? "Server error %d" : "Download failed (%d)", code);
+    } else if (len >= 0 && (uint32_t)len != gFwBytes) {
+      // The offer said one size and the download is another. Something changed
+      // underneath us between the two requests; refuse rather than flash a
+      // partition sized from the wrong number.
+      LOGT("[ota]", "  size mismatch: offered %u, serving %d", (unsigned)gFwBytes, len);
+      strlcpy(failMsg, "Size changed - try again", sizeof(failMsg));
+    } else if (!Update.begin(gFwBytes)) {
+      // Almost always "not enough space": the image is bigger than the OTA slot.
+      snprintf(failMsg, sizeof(failMsg), "%s", Update.errorString());
+    } else {
+      // The Update class hashes as it writes and refuses to finalise on a
+      // mismatch, so this single line is the entire integrity check — and it
+      // runs before anything touches the boot partition.
+      Update.setMD5(gFwMd5);
+      Update.onProgress(otaProgress);
+
+      size_t written = Update.writeStream(http.getStream());
+      if (written != gFwBytes) {
+        LOGT("[ota]", "  short write: %u of %u B after %lums",
+             (unsigned)written, (unsigned)gFwBytes, (unsigned long)(millis() - t0));
+        snprintf(failMsg, sizeof(failMsg), "Download stopped at %u%%",
+                 (unsigned)((uint64_t)written * 100ULL / gFwBytes));
+        Update.abort();
+      } else if (!Update.end(true)) {
+        // end(true) is where the MD5 is checked and, only if it passes, where
+        // otadata is pointed at the new partition.
+        snprintf(failMsg, sizeof(failMsg), "%s", Update.errorString());
+      } else {
+        ok = true;
+        LOGT("[ota]", "  wrote %u B in %lums, md5 verified",
+             (unsigned)written, (unsigned long)(millis() - t0));
+      }
+    }
+    http.end();
+  }
+
+  delete tls;
+  radioEnd();
+
+  if (!ok) {
+    // Recorded so the dashboard learns about it. The badge is still running the
+    // old image and perfectly usable, which is exactly why a failure here is
+    // otherwise invisible to everyone but the person holding it.
+    char rep[72];
+    snprintf(rep, sizeof(rep), "err|%s|%s", gFwVer, failMsg);
+    otaReportSave(rep);
+    fwFail(failMsg);
+    return;
+  }
+
+  char rep[72];
+  snprintf(rep, sizeof(rep), "ok|%s", gFwVer);
+  otaReportSave(rep);
+
+  gFwPhase = FW_DONE;
+  gFwPct = 100;
+  if (gState == ST_FWUP) renderUI();
+  LOGT("[ota]", "restarting into %s", gFwVer);
+  Serial.flush();
+  // Long enough to read the screen, and long enough that the panel has finished
+  // its refresh — resetting mid-refresh leaves the display in a half-written
+  // state that survives the reboot.
+  delay(2500);
+  ESP.restart();
+}
+
+// ===========================================================================
+//  SETUP PORTAL  (SoftAP + captive portal + browser OTA)
+// ===========================================================================
+//  The whole point: a non-technical user should never touch secrets.h or a CLI.
+//  Flow is — badge shows a QR, phone scans it and joins the badge's own hotspot,
+//  the captive portal pops up by itself, they pick their network from a live scan
+//  and type its password. Credentials land in NVS, so it never has to happen again.
+//
+//  The same web server also mounts /update (HTTPUpdateServer), which turns OTA into
+//  "open a link, choose firmware.bin, press Upload" instead of an espota command.
+static WebServer*        gWeb = nullptr;
+static DNSServer*        gDns = nullptr;
+static HTTPUpdateServer* gUpd = nullptr;
+static bool gPortalUp   = false;      // SoftAP + captive portal running
+static bool gWebUp      = false;      // web server running (portal OR station mode)
+static char gApSsid[24] = "";
+static char gApPass[16] = "";
+static char gJoinQr[96] = "";         // WIFI: URI encoded into the on-screen QR
+static char gPortalMsg[48] = "";
+static int  gScanN = 0;
+
+static const uint8_t DNS_PORT = 53;
+
+// Page chrome kept deliberately tiny — it is served from a 240 MHz MCU to a phone
+// browser, and every byte here is heap.
+static const char PORTAL_CSS[] PROGMEM =
+  "<style>body{font-family:-apple-system,system-ui,sans-serif;background:#111;color:#eee;"
+  "margin:0;padding:24px;max-width:520px}h1{font-size:20px;margin:0 0 4px}"
+  "p{color:#999;font-size:14px;margin:0 0 20px}label{display:block;font-size:13px;"
+  "margin:16px 0 6px;color:#bbb}select,input{width:100%;padding:12px;font-size:16px;"
+  "border-radius:8px;border:1px solid #333;background:#1c1c1c;color:#eee;box-sizing:border-box}"
+  "button{width:100%;margin-top:20px;padding:14px;font-size:16px;font-weight:600;"
+  "border:0;border-radius:8px;background:#fff;color:#111}"
+  "a{color:#8ab4f8}.ok{color:#7ee787}.err{color:#ff7b72}</style>";
+
+// Any page load means the user is still working through setup, so restart the idle
+// timer. Without this the portal would close on a fixed clock mid-password.
+static void portalTouch() { gRadioSince = millis(); }
+
+static void portalHandleRoot() {
+  portalTouch();
+  String h = F("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>");
+  h += F("<title>Onetap Labs Id setup</title>");
+  h += FPSTR(PORTAL_CSS);
+  h += F("<h1>Onetap Labs Id</h1><p>Choose your Wi-Fi network.</p>");
+  if (gPortalMsg[0]) { h += F("<p class=ok>"); h += gPortalMsg; h += F("</p>"); }
+  h += F("<form method=POST action=/save><label>Network</label><select name=s>");
+  for (int i = 0; i < gScanN; ++i) {
+    String ss = WiFi.SSID(i);
+    if (!ss.length()) continue;
+    h += F("<option value='"); h += ss; h += F("'>");
+    h += ss;
+    h += (WiFi.RSSI(i) > -60) ? F("  ****") : (WiFi.RSSI(i) > -75) ? F("  ***") : F("  **");
+    h += F("</option>");
+  }
+  h += F("</select><label>Password</label>");
+  h += F("<input name=p type=password autocomplete=off placeholder='network password'>");
+  h += F("<button type=submit>Connect</button></form>");
+  // The scan happens once when the portal starts; without this a network that was
+  // simply missed on the first sweep would leave the user stuck.
+  h += F("<p style='margin-top:20px'><a href=/scan>Rescan networks</a></p>");
+  gWeb->send(200, "text/html", h);
+}
+static void portalHandleScan() {
+  portalTouch();
+  gScanN = WiFi.scanNetworks();
+  gWeb->sendHeader("Location", "/", true);
+  gWeb->send(302, "text/plain", "");
+}
+
+static void portalHandleSave() {
+  portalTouch();
+  String s = gWeb->arg("s"), p = gWeb->arg("p");
+  if (!s.length()) { gWeb->sendHeader("Location", "/"); gWeb->send(302); return; }
+  wifiCredsSave(s.c_str(), p.c_str());
+
+  String h = F("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>");
+  h += FPSTR(PORTAL_CSS);
+  h += F("<h1>Saved</h1><p class=ok>Network '"); h += s;
+  h += F("' stored on the badge.</p><p>You can close this page and reconnect your phone "
+         "to your normal Wi-Fi. The badge will use these details from now on.</p>");
+  gWeb->send(200, "text/html", h);
+  snprintf(gPortalMsg, sizeof(gPortalMsg), "Saved: %s", s.c_str());
+}
+
+// Every OS probes a different URL to decide "is this hotspot really online?".
+// Answering all of them with a redirect is what makes the portal pop up by itself
+// instead of the user having to type an IP.
+static void portalHandleNotFound() {
+  portalTouch();          // a phone probing for captive detection is an active client
+  gWeb->sendHeader("Location", String("http://") + WiFi.softAPIP().toString(), true);
+  gWeb->send(302, "text/plain", "");
+}
+
+static void webBegin(bool captive) {
+  if (gWebUp) return;
+  gWeb = new WebServer(80);
+  gUpd = new HTTPUpdateServer();
+  gUpd->setup(gWeb, "/update");          // browser firmware upload, no CLI needed
+  if (captive) {
+    gWeb->on("/", portalHandleRoot);
+    gWeb->on("/scan", portalHandleScan);
+    gWeb->on("/save", HTTP_POST, portalHandleSave);
+    gWeb->onNotFound(portalHandleNotFound);
+  } else {
+    gWeb->on("/", []() {
+      String h = F("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>");
+      h += FPSTR(PORTAL_CSS);
+      h += F("<h1>Onetap Labs Id</h1><p>");
+      h += FW_VERSION;
+      h += F("</p><p><a href=/update>Update firmware</a></p>");
+      gWeb->send(200, "text/html", h);
+    });
+  }
+  gWeb->begin();
+  gWebUp = true;
+}
+static void webEnd() {
+  if (!gWebUp) return;
+  gWeb->stop();
+  delete gWeb; gWeb = nullptr;
+  delete gUpd; gUpd = nullptr;
+  gWebUp = false;
+}
+
+static bool portalBegin() {
+  if (gPortalUp) return true;
+  // Hosting an AP is as hard on the rail as joining one — same gate as radioBegin,
+  // or setup would brown out on a low cell exactly when a new user first tries it.
+  battRead();
+  if (!radioAllowed()) {
+    snprintf(gPortalMsg, sizeof(gPortalMsg), "Low battery - plug in USB");
+    return false;
+  }
+  // AP password is derived from the MAC so every badge differs, and it is shown on
+  // screen AND embedded in the QR — so scanning is genuinely one tap.
+  uint64_t mac = ESP.getEfuseMac();
+  snprintf(gApSsid, sizeof(gApSsid), "Labs-Id-%02X%02X",
+           (uint8_t)(mac >> 8), (uint8_t)mac);
+  snprintf(gApPass, sizeof(gApPass), "onetap%02X%02X",
+           (uint8_t)(mac >> 24), (uint8_t)(mac >> 16));
+  snprintf(gJoinQr, sizeof(gJoinQr), "WIFI:T:WPA;S:%s;P:%s;;", gApSsid, gApPass);
+
+  WiFi.mode(WIFI_AP_STA);                 // STA half is needed to scan while hosting
+  WiFi.softAP(gApSsid, gApPass);
+  delay(300);
+  gScanN = WiFi.scanNetworks();
+  gDns = new DNSServer();
+  gDns->start(DNS_PORT, "*", WiFi.softAPIP());   // hijack all DNS -> captive portal
+  webBegin(/*captive=*/ true);
+  gPortalUp = true;
+  gRadioUp = true; gBattStale = true;     // radio is live: ADC2 is off-limits
+  gRadioSince = millis();
+  gPortalStart = millis();
+  gPortalMsg[0] = 0;
+  return true;
+}
+static void portalEnd() {
+  if (!gPortalUp) return;
+  webEnd();
+  if (gDns) { gDns->stop(); delete gDns; gDns = nullptr; }
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_OFF);
+  gPortalUp = false;
+  gRadioUp = false;
+  gVbatPrev = 0; gBattStale = false;      // see radioEnd(): avoid a false "charging"
+  battRead();
+}
+
+// ===========================================================================
+//  STOPWATCH  /  TIMER
+// ===========================================================================
+//  Both hold SF_NO_SLEEP while running (light sleep would freeze the display and
+//  make the reading meaningless) and SF_TICK_1S for a once-a-second repaint.
+//  A 50 mAh cell only carries ~85 min of continuous awake time, so the stopwatch
+//  auto-stops at SW_MAX_MS rather than quietly flattening the battery.
+static const uint32_t SW_MAX_MS = 30UL * 60UL * 1000UL;    // 30 min
+static bool     swRun = false;
+static uint32_t swStart = 0, swAccum = 0, swLap = 0;
+static uint32_t swElapsed() { return swAccum + (swRun ? millis() - swStart : 0); }
+static void swToggle() {
+  if (swRun) { swAccum += millis() - swStart; swRun = false; }
+  else       { swStart = millis(); swRun = true; }
+}
+static void swReset() { swRun = false; swAccum = 0; swLap = 0; }
+
+static const int16_t TIMER_PRESET_S = 300;                 // 5 min default
+static bool     tmRun = false, tmFired = false;
+static int32_t  tmRemainMs = TIMER_PRESET_S * 1000L;
+static uint32_t tmLastTick = 0;
+static void tmReset() { tmRun = false; tmFired = false; tmRemainMs = TIMER_PRESET_S * 1000L; }
+static void tmAdjust(int32_t deltaS) {
+  if (tmRun) return;
+  int32_t s = tmRemainMs / 1000 + deltaS;
+  if (s < 10) s = 10; if (s > 5999) s = 5999;              // 10 s .. 99:59
+  tmRemainMs = s * 1000L;
+  tmFired = false;
+}
+// mm:ss.t  (tenths only matter for the stopwatch)
+static void fmtTime(char* b, size_t n, uint32_t ms, bool tenths) {
+  uint32_t total = ms / 100;
+  int t = total % 10, s = (total / 10) % 60, m = (int)(total / 600);
+  if (tenths) snprintf(b, n, "%02d:%02d.%d", m, s, t);
+  else        snprintf(b, n, "%02d:%02d", m, s);
+}
+
+// ===========================================================================
+//  SETTINGS  (persisted to NVS)
+// ===========================================================================
+//  Values live as int16_t so one generic table can drive the editor and the NVS
+//  round-trip; settingsApply() fans them out to the real globals. NVS keys are
+//  capped at 15 chars by the API — keep them short.
+enum SettingKind : uint8_t { SK_BOOL, SK_ENUM, SK_INT, SK_ACTION };
+struct SettingDef {
+  const char*        label;
+  const char*        nvsKey;    // nullptr = not persisted
+  SettingKind        kind;
+  int16_t            lo, hi, step;
+  const char* const* names;     // BOOL/ENUM value labels, indexed from lo
+  int16_t*           value;
+};
+
+static const char* const OFF_ON[]    = { "Off", "On" };
+static const char* const SLEEP_OPT[] = { "10 s", "20 s", "30 s", "60 s", "120 s" };
+static const char* const SLPMODE_OPT[]= { "Off", "Light", "Deep" };
+// Deep sleep can only be woken by an RTC-capable pad. Of our five buttons only
+// HOME(1) and RIGHT(2) qualify — 41/42/45 are not RTC GPIOs. EN is a hardware
+// reset and therefore always works regardless of this setting.
+static const char* const WAKE_OPT[]  = { "EN only", "HOME or EN" };
+static const char* const REFRESH_OPT[]= { "Partial", "Full" };
+// Full-refresh waveform speed. Fastest uses the vendor's 90 C "Fast 2" sequence;
+// both fast modes trade cold-temperature contrast for speed, so Normal is the
+// fallback if the panel ever looks washed out.
+static const char* const FULLSPD_OPT[]= { "Normal", "Fast", "Fastest" };
+static const char* const PAGE_OPT[]  = { "Card", "Banner", "Auth", "Pipeline" };
+static const char* const LIFEGEN_OPT[]= { "10", "20", "40", "80" };
+static const uint32_t    SLEEP_MS[]  = { 10000, 20000, 30000, 60000, 120000 };
+static const int         LIFEGEN_N[] = { 10, 20, 40, 80 };           // Life autoplay length
+
+static int16_t sSndUi = 0, sSndGame = 1, sSndAlarm = 1;
+static int16_t sSleepIdx  = 2;     // -> SLEEP_MS  (30 s)
+static int16_t sSleepMode = SLP_DEEP;
+static int16_t sWakeSrc   = 0;     // 0 = EN only, 1 = HOME or EN
+static int16_t sMenuFull = 1;      // 1 = full refresh on menu moves
+static int16_t sFullSpeed = 2;     // -> GxEPD2_213_OneTap::FullMode (default Fastest)
+static int16_t sStartPage = 0;
+static int16_t sLifeGens = 1;      // -> LIFEGEN_N
+
+static const SettingDef SETTINGS[] = {
+  { "UI beeps",     "snd_ui",   SK_BOOL,   0,   1,  1, OFF_ON,      &sSndUi     },
+  { "Game sound",   "snd_game", SK_BOOL,   0,   1,  1, OFF_ON,      &sSndGame   },
+  { "Alarm sound",  "snd_alrm", SK_BOOL,   0,   1,  1, OFF_ON,      &sSndAlarm  },
+  { "Sleep mode",   "slpmode",  SK_ENUM,   0,   2,  1, SLPMODE_OPT, &sSleepMode },
+  { "Sleep after",  "sleepidx", SK_ENUM,   0,   4,  1, SLEEP_OPT,   &sSleepIdx  },
+  { "Wake by",      "wakesrc",  SK_ENUM,   0,   1,  1, WAKE_OPT,    &sWakeSrc   },
+  { "Menu refresh", "menuref",  SK_ENUM,   0,   1,  1, REFRESH_OPT, &sMenuFull  },
+  { "Full refresh", "fullspd",  SK_ENUM,   0,   2,  1, FULLSPD_OPT, &sFullSpeed },
+  { "Start page",   "startpg",  SK_ENUM,   0,   3,  1, PAGE_OPT,    &sStartPage },
+  { "Life run",     "lifegen",  SK_ENUM,   0,   3,  1, LIFEGEN_OPT, &sLifeGens  },
+  { "Clock 24h",    "h24",      SK_BOOL,   0,   1,  1, OFF_ON,      &sH24       },
+  { "UTC offset",   "tzmin",    SK_INT, -720, 840, 15, nullptr,     &sTzMin     },  // 15-min steps
+  { "DST +1h",      "dst",      SK_BOOL,   0,   1,  1, OFF_ON,      &sDst       },
+  { "< Back",       nullptr,    SK_ACTION, 0,   0,  1, nullptr,     nullptr     },
+};
+static const int SETTINGS_N = sizeof(SETTINGS) / sizeof(SETTINGS[0]);
+
+static void settingsApply() {
+  gSndUi = sSndUi; gSndGame = sSndGame; gSndAlarm = sSndAlarm;
+  gMenuFullRefresh = (sMenuFull != 0);
+  gSleepAfterMs = SLEEP_MS[constrain((int)sSleepIdx, 0, 4)];
+  gSleepMode    = (uint8_t)constrain((int)sSleepMode, 0, 2);
+  display.epd2.setFullMode(
+      (GxEPD2_213_OneTap::FullMode)constrain((int)sFullSpeed, 0, 2));
+}
+static void settingsLoad() {
+  gPrefs.begin(NVS_NS, /*readOnly=*/ true);
+  for (int i = 0; i < SETTINGS_N; ++i)
+    if (SETTINGS[i].nvsKey && SETTINGS[i].value)
+      *SETTINGS[i].value = gPrefs.getShort(SETTINGS[i].nvsKey, *SETTINGS[i].value);
+  gPrefs.end();
+  settingsApply();
+}
+// Batched deliberately: a write per keypress would burn ~50 NVS writes per visit.
+static void settingsSave() {
+  gPrefs.begin(NVS_NS, /*readOnly=*/ false);
+  for (int i = 0; i < SETTINGS_N; ++i)
+    if (SETTINGS[i].nvsKey && SETTINGS[i].value)
+      gPrefs.putShort(SETTINGS[i].nvsKey, *SETTINGS[i].value);
+  gPrefs.end();
+  settingsApply();
+}
+
+// ===========================================================================
+//  DRAW per screen
+// ===========================================================================
+// small battery glyph: body + nub. Normal = level bar; charging = full body with
+// a knockout lightning bolt (fg = ink colour, bg = background it sits on).
+static void drawBattGlyph(int x, int y, int pct, bool charging, uint16_t fg, uint16_t bg) {
+  int bw = 20, bh = 10;
+  display.drawRect(x, y, bw, bh, fg);
+  display.fillRect(x + bw, y + 3, 2, bh - 6, fg);          // + terminal nub
+  if (charging) {
+    display.fillRect(x + 2, y + 2, bw - 4, bh - 4, fg);    // solid body
+    int c = x + 10;                                        // bolt knockout (zigzag)
+    display.fillTriangle(c + 2, y + 2, c - 3, y + 6, c + 1, y + 5, bg);
+    display.fillTriangle(c + 3, y + 5, c - 2, y + 8, c - 1, y + 5, bg);
+  } else {
+    int fw = (bw - 4) * constrain(pct, 0, 100) / 100;
+    if (fw > 0) display.fillRect(x + 2, y + 2, fw, bh - 4, fg);
+  }
+}
+// first letters of the first two words, uppercased (e.g. "Austin Lawrence" -> "AL")
+static void cardInitials(char* out, size_t n) {
+  int k = 0; bool atStart = true;
+  for (const char* s = gCardName; *s && k < (int)n - 1; ++s) {
+    if (*s == ' ') { atStart = true; continue; }
+    if (atStart) { char c = *s; if (c >= 'a' && c <= 'z') c -= 32; out[k++] = c; atStart = false; if (k >= 2) break; }
+  }
+  out[k] = 0;
+}
+static void drawCenteredInBox(const char* s, const GFXfont* f, int bx, int by, int bw, int bh) {
+  display.setFont(f);
+  int16_t x1, y1; uint16_t w, h;
+  display.getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  display.setTextColor(GxEPD_BLACK);
+  display.setCursor(bx + (bw - (int)w) / 2 - x1, by + (bh - (int)h) / 2 - y1);
+  display.print(s);
+}
+static void drawIdCard() {
+  int W = display.width(), H = display.height();
+  // ---- header bar: brand (left) + battery (right) ----
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt(CARD_ORG, F_HEAD, 8, 15, GxEPD_WHITE);
+  char pb[8]; snprintf(pb, sizeof(pb), "%d%%", gPct);
+  int gx = W - 8 - 22;                                     // battery glyph x (22 wide w/ nub)
+  int pw = textW(pb, F_BOLD8);
+  textAt(pb, F_BOLD8, gx - 5 - pw, 14, GxEPD_WHITE);
+  drawBattGlyph(gx, 4, gPct, gCharging, GxEPD_WHITE, GxEPD_BLACK);
+  // ---- monogram tile: fills the left column, framed, initials centered ----
+  int bx = 6, by = 28, bw = 62, bh = H - by - 6;           // 28..116
+  display.drawRect(bx, by, bw, bh, GxEPD_BLACK);
+  display.drawRect(bx + 1, by + 1, bw - 2, bh - 2, GxEPD_BLACK);
+  char ini[4]; cardInitials(ini, sizeof(ini));
+  drawCenteredInBox(ini, F_BANNER, bx, by, bw, bh);
+  // ---- identity block: fills the right column, full height ----
+  int x0 = bx + bw + 12;                                   // 80
+  const GFXfont* nf = fitName(gCardName, W - x0 - 8);
+  textAt(gCardName, nf, x0, 52, GxEPD_BLACK);
+  textAt(gCardTitle, F_BODY, x0, 74, GxEPD_BLACK);
+  display.drawFastHLine(x0, 86, W - x0 - 8, GxEPD_BLACK);
+  textAt(gCardId, F_BODY, x0, 110, GxEPD_BLACK);
+}
+static void drawBanner() {
+  drawCentered("Onetap", F_BANNER, 58);
+  drawCentered("LABS",   F_BANNER, 100);
+}
+static void drawAuth() {
+  drawCentered("Onetap Labs",   F_NAME12, 52);
+  drawCentered("INTERNAL AUTH", F_BODY,   84);
+}
+// Shared list chrome: header bar, up to LIST_ROWS rows, selection bar, scrollbar.
+// The hint is RIGHT-ALIGNED off its measured width — the old code used a magic
+// x = W-118 offset that was narrower than the string, which is why "=open" was
+// running off the right edge of the panel.
+static const int LIST_Y0 = 40, LIST_DY = 19;
+// x where row labels start (clear of the ">" selection caret), and the minimum
+// gap kept between a label and the value column so they read as two columns
+// rather than one run-on string.
+static const int LIST_LABEL_X = 20, LIST_GUTTER = 8;
+// Row text comes from callbacks so the same chrome serves plain menus, the
+// settings editor (which needs a right-aligned value column) and the I2C scan.
+typedef const char* (*RowFn)(int index, char* buf, size_t n);
+
+// Defined with the pipeline drawing below; drawListCb needs it to clip labels
+// against the measured value column. Parameters are deliberately left unnamed
+// so this declaration does not match the marker test/host/mkharness.py uses to
+// lift the real definition — grab() takes the first match, and matching here
+// would have it extract a prototype and silently test nothing.
+static const char* fitEllipsis(const char*, const GFXfont*, int, char*, size_t);
+
+static void drawListCb(const char* title, const ListView& v, const char* hint,
+                       RowFn label, RowFn value) {
+  int W = display.width();
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt(title, F_HEAD, 8, 15, GxEPD_WHITE);
+  if (hint) textAt(hint, F_BOLD8, W - 8 - (int)textW(hint, F_BOLD8), 15, GxEPD_WHITE);
+
+  bool scroll = v.n > LIST_ROWS;
+  int  rowRight = scroll ? W - 10 : W - 2;      // leave a lane for the scrollbar
+  int  y = LIST_Y0;
+  char lb[40], vb[24];
+  for (int r = 0; r < LIST_ROWS; ++r) {
+    int i = v.top + r;
+    if (i >= v.n) break;
+    bool sel = (i == v.sel);
+    uint16_t ink = sel ? GxEPD_WHITE : GxEPD_BLACK;
+    if (sel) {
+      display.fillRect(2, y - 15, rowRight - 2, 20, GxEPD_BLACK);
+      textAt(">", F_BODY, 6, y, GxEPD_WHITE);
+    }
+    // Value FIRST, so the label can be clipped against where it actually lands.
+    // Callers used to pass their own label budget, which meant guessing the
+    // value column's width — and a guess is wrong the moment a value is wider
+    // than expected ("5d ago" and "120d ago" are not "~40 px"). The label then
+    // ran straight under the value, because setTextWrap(false) stops wrapping
+    // but nothing here clips.
+    int labelMax = rowRight - 4 - LIST_LABEL_X;
+    if (value) {
+      vb[0] = 0;
+      const char* vs = value(i, vb, sizeof(vb));
+      if (vs && *vs) {
+        int vw = (int)textW(vs, F_BOLD8);
+        textAt(vs, F_BOLD8, rowRight - 4 - vw, y, ink);
+        labelMax -= vw + LIST_GUTTER;
+      }
+    }
+    lb[0] = 0;
+    const char* ls = label(i, lb, sizeof(lb));
+    if (labelMax < 16) labelMax = 16;          // degenerate, but never negative
+    char clip[64];
+    textAt(fitEllipsis(ls, F_BODY, labelMax, clip, sizeof(clip)),
+           F_BODY, LIST_LABEL_X, y, ink);
+    y += LIST_DY;
+  }
+  if (scroll) {                                  // track + proportional thumb
+    int tx = W - 7, ty = 26, th = 92;
+    display.drawRect(tx, ty, 5, th, GxEPD_BLACK);
+    int thumbH = th * LIST_ROWS / v.n; if (thumbH < 8) thumbH = 8;
+    int thumbY = ty + (th - thumbH) * v.top / (v.n - LIST_ROWS);
+    display.fillRect(tx + 1, thumbY + 1, 3, thumbH - 2, GxEPD_BLACK);
+  }
+}
+// Plain string-array list. gListItems is the bridge to the callback form; safe
+// because drawing is single-threaded and synchronous.
+static const char* const* gListItems = nullptr;
+static const char* listItemLabel(int i, char*, size_t) { return gListItems[i]; }
+static void drawList(const char* title, const char* const* items, const ListView& v, const char* hint) {
+  gListItems = items;
+  drawListCb(title, v, hint, listItemLabel, nullptr);
+}
+
+static const char* setLabel(int i, char*, size_t) { return SETTINGS[i].label; }
+static const char* setValue(int i, char* b, size_t n) {
+  const SettingDef& s = SETTINGS[i];
+  if (s.kind == SK_ACTION || !s.value) return "";
+  if (s.names) return s.names[constrain((int)*s.value, (int)s.lo, (int)s.hi) - s.lo];
+  if (s.nvsKey && !strcmp(s.nvsKey, "tzmin")) {          // minutes -> +HH:MM
+    int v = *s.value; char sg = v < 0 ? '-' : '+'; v = abs(v);
+    snprintf(b, n, "%c%02d:%02d", sg, v / 60, v % 60);
+    return b;
+  }
+  snprintf(b, n, "%d", (int)*s.value);
+  return b;
+}
+static ListView gSettingsView = { 0, 0, (int8_t)SETTINGS_N };
+static void drawSettings() { drawListCb("SETTINGS", gSettingsView, "< > change", setLabel, setValue); }
+
+static void drawMenu() {
+  const MenuDef& m = MENUS[gMenuId];
+  drawList(m.title, m.items, gMenuView[gMenuId], "RIGHT=open");
+}
+static void drawMark(int cell, int x0, int y0, int cs) {
+  int col = cell % 3, row = cell / 3;
+  int cx = x0 + col * cs, cy = y0 + row * cs, pad = 6;
+  if (ttt[cell] == 1) {              // X
+    display.drawLine(cx + pad, cy + pad, cx + cs - pad, cy + cs - pad, GxEPD_BLACK);
+    display.drawLine(cx + pad, cy + cs - pad, cx + cs - pad, cy + pad, GxEPD_BLACK);
+    display.drawLine(cx + pad + 1, cy + pad, cx + cs - pad + 1, cy + cs - pad, GxEPD_BLACK);
+    display.drawLine(cx + pad + 1, cy + cs - pad, cx + cs - pad + 1, cy + pad, GxEPD_BLACK);
+  } else if (ttt[cell] == 2) {       // O
+    display.drawCircle(cx + cs / 2, cy + cs / 2, cs / 2 - pad, GxEPD_BLACK);
+    display.drawCircle(cx + cs / 2, cy + cs / 2, cs / 2 - pad - 1, GxEPD_BLACK);
+  }
+}
+static void drawTTT() {
+  int x0 = 6, y0 = 7, cs = 36;       // 3x3 board = 108 px
+  for (int i = 1; i < 3; ++i) {
+    display.drawFastVLine(x0 + i * cs, y0, cs * 3, GxEPD_BLACK);
+    display.drawFastHLine(x0, y0 + i * cs, cs * 3, GxEPD_BLACK);
+  }
+  for (int c = 0; c < 9; ++c) drawMark(c, x0, y0, cs);
+  if (!tttWinner) {                  // cursor box
+    int col = tttCur % 3, row = tttCur / 3, cx = x0 + col * cs, cy = y0 + row * cs;
+    display.drawRect(cx + 1, cy + 1, cs - 2, cs - 2, GxEPD_BLACK);
+    display.drawRect(cx + 2, cy + 2, cs - 4, cs - 4, GxEPD_BLACK);
+  }
+  int px = x0 + cs * 3 + 8;          // side panel
+  textAt("TIC-TAC-TOE", F_BOLD8, px, 20, GxEPD_BLACK);
+  if (tttWinner == 0)      textAt("You: X", F_BODY, px, 46, GxEPD_BLACK);
+  else if (tttWinner == 1) textAt("YOU WIN!", F_BODY, px, 46, GxEPD_BLACK);
+  else if (tttWinner == 2) textAt("CPU wins", F_BODY, px, 46, GxEPD_BLACK);
+  else                     textAt("Draw", F_BODY, px, 46, GxEPD_BLACK);
+  if (tttWinner) textAt("RIGHT=new", F_BOLD8, px, 72, GxEPD_BLACK);
+  else           textAt("< > move", F_BOLD8, px, 72, GxEPD_BLACK);
+  textAt(tttWinner ? "HOME=menu" : "UP=place", F_BOLD8, px, 92, GxEPD_BLACK);
+  textAt("HOME=menu", F_BOLD8, px, 112, GxEPD_BLACK);
+}
+static void drawPip(int cx, int cy, int r) { display.fillCircle(cx, cy, r, GxEPD_BLACK); }
+static void drawDice() {
+  int s = 96, x0 = 12, y0 = 13, r = 7;
+  display.drawRoundRect(x0, y0, s, s, 12, GxEPD_BLACK);
+  display.drawRoundRect(x0 + 1, y0 + 1, s - 2, s - 2, 11, GxEPD_BLACK);
+  int a = x0 + s / 4, b = x0 + s / 2, c = x0 + 3 * s / 4;
+  int d = y0 + s / 4, e = y0 + s / 2, f = y0 + 3 * s / 4;
+  bool p[7] = {false,false,false,false,false,false,false};
+  switch (gDie) {
+    case 1: p[0]=1; break;
+    case 2: p[1]=p[2]=1; break;
+    case 3: p[0]=p[1]=p[2]=1; break;
+    case 4: p[1]=p[2]=p[3]=p[4]=1; break;
+    case 5: p[0]=p[1]=p[2]=p[3]=p[4]=1; break;
+    case 6: p[1]=p[2]=p[3]=p[4]=p[5]=p[6]=1; break;
+  }
+  if (p[0]) drawPip(b, e, r);
+  if (p[1]) drawPip(a, d, r);
+  if (p[2]) drawPip(c, f, r);
+  if (p[3]) drawPip(c, d, r);
+  if (p[4]) drawPip(a, f, r);
+  if (p[5]) drawPip(a, e, r);
+  if (p[6]) drawPip(c, e, r);
+  int px = x0 + s + 12;
+  textAt("DICE", F_NAME12, px, 40, GxEPD_BLACK);
+  char v[8]; snprintf(v, sizeof(v), "= %d", gDie);
+  textAt(v, F_BODY, px, 68, GxEPD_BLACK);
+  textAt("any=roll", F_BOLD8, px, 92, GxEPD_BLACK);
+  textAt("HOME=menu", F_BOLD8, px, 112, GxEPD_BLACK);
+}
+static void drawHiLo() {
+  int W = display.width();
+  textAt("HIGHER / LOWER", F_BOLD8, 8, 16, GxEPD_BLACK);
+  char n[8]; snprintf(n, sizeof(n), "%d", hiloCur);
+  drawCentered(n, F_BANNER, 74);
+  char sc[24]; snprintf(sc, sizeof(sc), "Score: %d", hiloScore);
+  textAt(sc, F_BODY, 8, 100, GxEPD_BLACK);
+  if (hiloOver) {
+    textAt("GAME OVER  RIGHT=retry", F_BOLD8, 8, 116, GxEPD_BLACK);
+  } else {
+    textAt("UP=higher", F_BOLD8, W - 92, 100, GxEPD_BLACK);
+    textAt("DOWN=lower", F_BOLD8, W - 92, 116, GxEPD_BLACK);
+  }
+}
+// ---- system info: 2 pages (power / build) ----------------------------------
+static int gSysPage = 0;
+static const int SYS_PAGES = 2;
+static void drawSysInfo() {
+  int W = display.width();
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt(gSysPage == 0 ? "POWER" : "BUILD", F_HEAD, 8, 15, GxEPD_WHITE);
+  textAt("< > page", F_BOLD8, W - 8 - (int)textW("< > page", F_BOLD8), 15, GxEPD_WHITE);
+  char l[56];
+  if (gSysPage == 0) {
+    // Flag a stale reading explicitly: with WiFi up, ADC2 can't be trusted, so the
+    // number on screen is the last good sample rather than a live one.
+    snprintf(l, sizeof(l), "%.2f V   %d%%%s", gVbat, gPct,
+             gBattStale ? "  (stale)" : gCharging ? "   CHARGING" : "");
+    textAt(l, F_BODY, 8, 44, GxEPD_BLACK);
+    int bx = 8, by = 52, bw = W - 40, bh = 16;          // battery bar
+    display.drawRect(bx, by, bw, bh, GxEPD_BLACK);
+    display.fillRect(bx + bw, by + 4, 4, bh - 8, GxEPD_BLACK);
+    display.fillRect(bx + 2, by + 2, (bw - 4) * gPct / 100, bh - 4, GxEPD_BLACK);
+    snprintf(l, sizeof(l), "CPU %u MHz   Uptime %lus",
+             (unsigned)getCpuFrequencyMhz(), (unsigned long)(millis() / 1000));
+    textAt(l, F_BOLD8, 8, 88, GxEPD_BLACK);
+    snprintf(l, sizeof(l), "Sleep %s %lus   Reset %s",
+             SLPMODE_OPT[constrain((int)gSleepMode, 0, 2)],
+             (unsigned long)(gSleepAfterMs / 1000), gResetReason);
+    textAt(l, F_BOLD8, 8, 106, GxEPD_BLACK);
+  } else {
+    textAt(FW_VERSION, F_BODY, 8, 44, GxEPD_BLACK);
+    snprintf(l, sizeof(l), "Built %s", __DATE__);
+    textAt(l, F_BOLD8, 8, 64, GxEPD_BLACK);
+    snprintf(l, sizeof(l), "Heap %uK   Flash %uMB",
+             (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(ESP.getFlashChipSize() / (1024 * 1024)));
+    textAt(l, F_BOLD8, 8, 84, GxEPD_BLACK);
+    uint64_t mac = ESP.getEfuseMac();
+    snprintf(l, sizeof(l), "MAC %02X:%02X:%02X:%02X:%02X:%02X",
+             (uint8_t)(mac), (uint8_t)(mac >> 8), (uint8_t)(mac >> 16),
+             (uint8_t)(mac >> 24), (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
+    textAt(l, F_BOLD8, 8, 104, GxEPD_BLACK);
+  }
+}
+
+// ---- advanced hardware monitor (key/value scrolling list) ------------------
+static const char* hwLabel(int i, char*, size_t) { return HW_LABELS[i]; }
+static const char* hwValue(int i, char* b, size_t n) {
+  switch (i) {
+    case HW_CHIP:      snprintf(b, n, "%s r%d", ESP.getChipModel(), (int)ESP.getChipRevision()); break;
+    case HW_CORES:     snprintf(b, n, "%d", (int)ESP.getChipCores()); break;
+    case HW_CLOCK:     snprintf(b, n, "%u MHz", (unsigned)getCpuFrequencyMhz()); break;
+    case HW_APB:       snprintf(b, n, "%u MHz", (unsigned)(getApbFrequency() / 1000000)); break;
+    case HW_HEAP:      return fmtKB(b, n, ESP.getHeapSize());
+    case HW_HEAPFREE:  return fmtKB(b, n, ESP.getFreeHeap());
+    case HW_HEAPMIN:   return fmtKB(b, n, ESP.getMinFreeHeap());     // lifetime low-water mark
+    case HW_HEAPBLK:   return fmtKB(b, n, ESP.getMaxAllocHeap());    // fragmentation indicator
+    // Report PSRAM honestly: it is physically on the module but this build leaves it
+    // disabled (platformio.ini memory_type=dio_qspi, BOARD_HAS_PSRAM commented out),
+    // so the API would otherwise just say 0 and look like missing hardware.
+    case HW_PSRAM:     if (!psramFound()) { snprintf(b, n, "off in build"); break; }
+                       return fmtMB(b, n, ESP.getPsramSize());
+    case HW_PSRAMFREE: if (!psramFound()) { snprintf(b, n, "--"); break; }
+                       return fmtKB(b, n, ESP.getFreePsram());
+    case HW_FLASHCFG:  return fmtMB(b, n, ESP.getFlashChipSize());
+    case HW_FLASHPHYS: return fmtMB(b, n, flashPhysBytes());
+    case HW_FLASHMODE: snprintf(b, n, "%s", flashModeName()); break;
+    case HW_FLASHSPD:  snprintf(b, n, "%u MHz", (unsigned)(ESP.getFlashChipSpeed() / 1000000)); break;
+    case HW_FW:        return fmtKB(b, n, ESP.getSketchSize());
+    case HW_APPFREE:   return fmtKB(b, n, ESP.getFreeSketchSpace());
+    default:           return "";
+  }
+  return b;
+}
+static ListView gHwView = { 0, 0, (int8_t)HW_N };
+static void drawHwInfo() {
+  // A configured-vs-physical flash mismatch means the board definition is wrong,
+  // which silently breaks the partition table — worth flagging in the header so it
+  // is visible without scrolling down to the flash rows.
+  uint32_t phys = flashPhysBytes();
+  bool mismatch = phys && phys != ESP.getFlashChipSize();
+  drawListCb("CPU & MEMORY", gHwView, mismatch ? "! cfg != phys" : "RT=refresh",
+             hwLabel, hwValue);
+}
+
+// ---- advanced battery page (graphical, with voltage sparkline) -------------
+static void drawSpark(int x, int y, int w, int h) {
+  display.drawRect(x, y, w, h, GxEPD_BLACK);
+  if (gVHistN < 2) {
+    textAt("collecting...", F_BOLD8, x + 6, y + h / 2 + 4, GxEPD_BLACK);
+    return;
+  }
+  int lo = gVMin, hi = gVMax;
+  if (hi - lo < 40) { int mid = (hi + lo) / 2; lo = mid - 20; hi = mid + 20; }  // don't zoom noise
+  int px = -1, py = 0;
+  for (int i = 0; i < gVHistN; ++i) {
+    int idx = (gVHistHead - gVHistN + i + VHIST_N) % VHIST_N;
+    int cx = x + 1 + (w - 2) * i / (gVHistN - 1);
+    int cy = y + h - 2 - (h - 4) * (gVHist[idx] - lo) / (hi - lo);
+    cy = constrain(cy, y + 1, y + h - 2);
+    if (px >= 0) display.drawLine(px, py, cx, cy, GxEPD_BLACK);
+    px = cx; py = cy;
+  }
+}
+static void drawBattAdv() {
+  int W = display.width();
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt("BATTERY", F_HEAD, 8, 15, GxEPD_WHITE);
+  const char* st = gBattStale ? "STALE" : gCharging ? "CHARGING" : "DISCHARGING";
+  textAt(st, F_BOLD8, W - 8 - (int)textW(st, F_BOLD8), 15, GxEPD_WHITE);
+
+  char b[40];
+  // --- left column: headline % / voltage / bar / mAh ---
+  snprintf(b, sizeof(b), "%d%%", gPct);
+  textAt(b, F_BANNER, 4, 56, GxEPD_BLACK);
+  snprintf(b, sizeof(b), "%.3f V", gVbat);
+  textAt(b, F_NAME12, 4, 78, GxEPD_BLACK);
+  int bx = 4, by = 84, bw = 110, bh = 14;
+  display.drawRect(bx, by, bw, bh, GxEPD_BLACK);
+  display.fillRect(bx + bw, by + 4, 3, bh - 8, GxEPD_BLACK);
+  display.fillRect(bx + 2, by + 2, (bw - 4) * constrain(gPct, 0, 100) / 100, bh - 4, GxEPD_BLACK);
+  float mah = BATT_CAPACITY_MAH * gPct / 100.0f;
+  snprintf(b, sizeof(b), "%.0f / %.0f mAh", mah, BATT_CAPACITY_MAH);
+  textAt(b, F_BOLD8, 4, 116, GxEPD_BLACK);
+
+  // --- right column: sparkline + derived numbers ---
+  int sx = 122, sw = W - sx - 4;
+  drawSpark(sx, 26, sw, 46);
+  if (gVMax >= gVMin) {
+    snprintf(b, sizeof(b), "%.2f - %.2f V", gVMin / 1000.0f, gVMax / 1000.0f);
+    textAt(b, F_BOLD8, sx, 84, GxEPD_BLACK);
+  }
+  // Runtime estimates from the two draw regimes — the honest range, since we have
+  // no current sense and the real figure depends entirely on how often it wakes.
+  // Standby figure follows the ACTIVE sleep mode — deep sleep is ~50x lighter than
+  // light sleep, so quoting one number for both would be misleading.
+  float idleMa = (gSleepMode == SLP_DEEP)  ? DRAW_DEEP_MA
+               : (gSleepMode == SLP_LIGHT) ? DRAW_IDLE_MA : DRAW_AWAKE_MA;
+  float idleH  = mah / idleMa;
+  float awakeM = mah / DRAW_AWAKE_MA * 60.0f;
+  if (idleH >= 24.0f) snprintf(b, sizeof(b), "off %.0fd  on %.0fm", idleH / 24.0f, awakeM);
+  else                snprintf(b, sizeof(b), "off %.0fh  on %.0fm", idleH, awakeM);
+  textAt(b, F_BOLD8, sx, 98, GxEPD_BLACK);
+  // Charge rate implied by R9 — surfaces the real hardware problem on the device.
+  float ichg = 1000.0f / R9_KOHM, crate = ichg / BATT_CAPACITY_MAH;
+  snprintf(b, sizeof(b), "chg %.0fmA = %.0fC%s", ichg, crate, crate > 1.5f ? " !" : "");
+  textAt(b, F_BOLD8, sx, 112, GxEPD_BLACK);
+
+  if (crate > 1.5f) {                               // make the warning impossible to miss
+    display.drawRect(sx - 2, 102, sw + 4, 14, GxEPD_BLACK);
+  }
+}
+
+// ---- QR rendering: no header, so the full 122 px height is available -------
+// Draws the code at ox and returns the x where an info panel can start, or -1 if
+// the payload is too long to encode at a scannable size.
+static int drawQrAt(const char* data, int ox) {
+  int H = display.height();
+  uint8_t ver = qrPickVersion(strlen(data));
+  if (!ver) return -1;
+  QRCode qr;
+  qrcode_initText(&qr, gQrBuf, ver, ECC_LOW, data);
+  const int quiet = 2;                                  // 2 modules is enough for phones
+  int total = qr.size + 2 * quiet;
+  int scale = (H - 2) / total; if (scale < 1) scale = 1; if (scale > 4) scale = 4;
+  int side  = total * scale;
+  int oy = (H - side) / 2;
+  for (uint8_t y = 0; y < qr.size; ++y)
+    for (uint8_t x = 0; x < qr.size; ++x)
+      if (qrcode_getModule(&qr, x, y))
+        display.fillRect(ox + (x + quiet) * scale, oy + (y + quiet) * scale,
+                         scale, scale, GxEPD_BLACK);
+  return ox + side + 10;
+}
+static void drawQr() {
+  const QrPayload& p = QR_PAYLOADS[gQrSel];
+  int tx = drawQrAt(p.data, 4);
+  if (tx < 0) { drawCentered("payload too long", F_BODY, 64); return; }
+  textAt(p.label, F_NAME12, tx, 36, GxEPD_BLACK);
+  textAt("Scan to",  F_BODY, tx, 62, GxEPD_BLACK);
+  textAt("connect",  F_BODY, tx, 80, GxEPD_BLACK);
+  char l[24]; snprintf(l, sizeof(l), "%d / %d", gQrSel + 1, QR_N);
+  textAt(l, F_BOLD8, tx, 104, GxEPD_BLACK);
+  textAt("< > next", F_BOLD8, tx, 118, GxEPD_BLACK);
+}
+
+// ---- WiFi setup portal screen ---------------------------------------------
+static void drawSetup() {
+  int W = display.width();
+  if (!gPortalUp) {                                     // pre-flight explainer
+    display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+    textAt("WI-FI SETUP", F_HEAD, 8, 15, GxEPD_WHITE);
+    if (gPortalMsg[0]) {                                // e.g. the low-battery refusal
+      textAt(gPortalMsg, F_BODY, 8, 46, GxEPD_BLACK);
+      textAt("RIGHT = retry    HOME = back", F_BOLD8, 8, 112, GxEPD_BLACK);
+      return;
+    }
+    textAt("Puts the badge in setup mode.", F_BODY, 8, 44, GxEPD_BLACK);
+    textAt("You'll scan a code with your", F_BOLD8, 8, 66, GxEPD_BLACK);
+    textAt("phone, then pick your network.", F_BOLD8, 8, 82, GxEPD_BLACK);
+    textAt("RIGHT = start    HOME = back", F_BOLD8, 8, 112, GxEPD_BLACK);
+    return;
+  }
+  int tx = drawQrAt(gJoinQr, 4);                        // scan-to-join-hotspot
+  if (tx < 0) tx = 100;
+  textAt("1. Scan this", F_BOLD8, tx, 24, GxEPD_BLACK);
+  textAt(gApSsid, F_NAME10, tx, 46, GxEPD_BLACK);
+  char l[32]; snprintf(l, sizeof(l), "key %s", gApPass);
+  textAt(l, F_BOLD8, tx, 62, GxEPD_BLACK);
+  textAt("2. Pick your", F_BOLD8, tx, 84, GxEPD_BLACK);
+  textAt("   network", F_BOLD8, tx, 98, GxEPD_BLACK);
+  // Confirmation comes from the phone, so mirror it here too — otherwise the user
+  // has no way to tell the badge actually stored anything.
+  if (gPortalMsg[0]) textAt(gPortalMsg, F_BOLD8, tx, 118, GxEPD_BLACK);
+  else               textAt("HOME = cancel", F_BOLD8, tx, 118, GxEPD_BLACK);
+}
+
+// ---- 2048 ------------------------------------------------------------------
+static void draw2048() {
+  const int cs = 28, bx = 4, by = 6;             // 4x4 board = 112 px
+  for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) {
+    int x = bx + c * cs, y = by + r * cs;
+    display.drawRect(x, y, cs, cs, GxEPD_BLACK);
+    uint16_t v = g2048[r*4+c];
+    if (!v) continue;
+    char t[8]; snprintf(t, sizeof(t), "%u", (unsigned)v);
+    // Big tiles are inverted so a busy board still reads at a glance.
+    if (v >= 128) {
+      display.fillRect(x + 1, y + 1, cs - 2, cs - 2, GxEPD_BLACK);
+      display.setFont(F_BOLD8); display.setTextColor(GxEPD_WHITE);
+      int tw = textW(t, F_BOLD8);
+      display.setCursor(x + (cs - tw) / 2, y + cs / 2 + 5); display.print(t);
+    } else {
+      const GFXfont* f = (v >= 16) ? F_BOLD8 : F_BODY;
+      int tw = textW(t, f);
+      textAt(t, f, x + (cs - tw) / 2, y + cs / 2 + 5, GxEPD_BLACK);
+    }
+  }
+  int px = bx + 4 * cs + 10;
+  textAt("2048", F_NAME12, px, 30, GxEPD_BLACK);
+  char l[20];
+  snprintf(l, sizeof(l), "%lu", (unsigned long)g2048Score); textAt(l, F_BODY, px, 56, GxEPD_BLACK);
+  snprintf(l, sizeof(l), "best %lu", (unsigned long)g2048Best); textAt(l, F_BOLD8, px, 76, GxEPD_BLACK);
+  if (g2048Over) { textAt("GAME OVER", F_BOLD8, px, 100, GxEPD_BLACK);
+                   textAt("RIGHT=new", F_BOLD8, px, 116, GxEPD_BLACK); }
+  else             textAt("arrows=slide", F_BOLD8, px, 116, GxEPD_BLACK);
+}
+
+// ---- Snake -----------------------------------------------------------------
+static void drawSnake() {
+  const int cell = 8, ox = 2, oy = 16;           // play area 192 x 88
+  display.drawRect(ox - 2, oy - 2, SNK_W * cell + 4, SNK_H * cell + 4, GxEPD_BLACK);
+  for (int i = 0; i < snkLen; ++i) {
+    int x = ox + snkX[i] * cell, y = oy + snkY[i] * cell;
+    if (i == 0) display.fillRect(x, y, cell, cell, GxEPD_BLACK);            // head solid
+    else        display.fillRect(x + 1, y + 1, cell - 2, cell - 2, GxEPD_BLACK);
+  }
+  display.fillCircle(ox + snkFx * cell + cell/2, oy + snkFy * cell + cell/2, cell/2 - 1, GxEPD_BLACK);
+  int px = ox + SNK_W * cell + 8;
+  textAt("SNAKE", F_BOLD8, px, 22, GxEPD_BLACK);
+  char l[16];
+  snprintf(l, sizeof(l), "%d", snkScore);      textAt(l, F_NAME12, px, 52, GxEPD_BLACK);
+  snprintf(l, sizeof(l), "best %d", snkBest);  textAt(l, F_BOLD8, px, 72, GxEPD_BLACK);
+  if (snkDead) { textAt("DEAD", F_BOLD8, px, 96, GxEPD_BLACK);
+                 textAt("RT=new", F_BOLD8, px, 112, GxEPD_BLACK); }
+  else           textAt("arrows", F_BOLD8, px, 112, GxEPD_BLACK);
+}
+
+// ---- Life ------------------------------------------------------------------
+static void drawLife() {
+  const int cell = 6, ox = 2, oy = 2;            // 240 x 108
+  for (int y = 0; y < LIFE_H; ++y) for (int x = 0; x < LIFE_W; ++x)
+    if (lifeGrid[y][x]) display.fillRect(ox + x*cell, oy + y*cell, cell - 1, cell - 1, GxEPD_BLACK);
+  // status strip along the bottom, knocked out of a black bar so it stays legible
+  int W = display.width(), H = display.height();
+  display.fillRect(0, H - 14, W, 14, GxEPD_BLACK);
+  char l[44];
+  snprintf(l, sizeof(l), "LIFE  gen %lu  pop %d", (unsigned long)lifeGen, lifePop());
+  textAt(l, F_BOLD8, 4, H - 4, GxEPD_WHITE);
+  const char* h = "RT=step DN=run UP=seed";
+  textAt(h, F_BOLD8, W - 4 - (int)textW(h, F_BOLD8), H - 4, GxEPD_WHITE);
+}
+
+// ---- Simon -----------------------------------------------------------------
+static void drawSimon() {
+  int W = display.width();
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt("SIMON", F_HEAD, 8, 15, GxEPD_WHITE);
+  char hb[20]; snprintf(hb, sizeof(hb), "best %d", simonBest);
+  textAt(hb, F_BOLD8, W - 8 - (int)textW(hb, F_BOLD8), 15, GxEPD_WHITE);
+
+  // four pads, each with its own SHAPE so the game works with sound off
+  const int pw = 52, ph = 46, gap = 8;
+  int total = 4 * pw + 3 * gap, x0 = (W - total) / 2, y0 = 30;
+  const char* lbl[4] = { "UP", "LT", "RT", "DN" };
+  for (int i = 0; i < 4; ++i) {
+    int x = x0 + i * (pw + gap);
+    bool on = (simonFlash == i);
+    if (on) display.fillRect(x, y0, pw, ph, GxEPD_BLACK);
+    else    display.drawRect(x, y0, pw, ph, GxEPD_BLACK);
+    uint16_t ink = on ? GxEPD_WHITE : GxEPD_BLACK;
+    int cx = x + pw / 2, cy = y0 + ph / 2 - 4;
+    switch (i) {                                  // distinct glyph per pad
+      case 0: display.fillTriangle(cx, cy - 9, cx - 9, cy + 6, cx + 9, cy + 6, ink); break;
+      case 1: display.fillTriangle(cx - 9, cy, cx + 6, cy - 9, cx + 6, cy + 9, ink); break;
+      case 2: display.fillTriangle(cx + 9, cy, cx - 6, cy - 9, cx - 6, cy + 9, ink); break;
+      case 3: display.fillTriangle(cx, cy + 9, cx - 9, cy - 6, cx + 9, cy - 6, ink); break;
+    }
+    int lw = textW(lbl[i], F_BOLD8);
+    textAt(lbl[i], F_BOLD8, x + (pw - lw) / 2, y0 + ph - 4, ink);
+  }
+  char l[40];
+  if (simonOver)        snprintf(l, sizeof(l), "WRONG - round %d.  any=retry", simonLen);
+  else if (simonLen == 0) snprintf(l, sizeof(l), "any pad = start");
+  else if (simonShowing)  snprintf(l, sizeof(l), "watch...  round %d", simonLen);
+  else                    snprintf(l, sizeof(l), "repeat it  %d/%d", simonPos, simonLen);
+  textAt(l, F_BOLD8, 8, 116, GxEPD_BLACK);
+}
+
+// ---- clock -----------------------------------------------------------------
+static void drawClock() {
+  int W = display.width();
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt("CLOCK", F_HEAD, 8, 15, GxEPD_WHITE);
+  const char* q = (gTimeQ == TQ_SYNCED) ? "SYNCED" : (gTimeQ == TQ_STALE) ? "APPROX" : "NOT SET";
+  textAt(q, F_BOLD8, W - 8 - (int)textW(q, F_BOLD8), 15, GxEPD_WHITE);
+
+  if (gTimeQ == TQ_NONE) {
+    drawCentered("--:--", F_BANNER, 76);
+    textAt(radioConfigured() ? "UP = sync over WiFi" : "Add include/secrets.h to sync",
+           F_BOLD8, 8, 112, GxEPD_BLACK);
+    return;
+  }
+  struct tm t; localNow(t);
+  char b[16];
+  int hh = t.tm_hour;
+  if (!sH24) { hh = hh % 12; if (!hh) hh = 12; }
+  snprintf(b, sizeof(b), "%02d:%02d", hh, t.tm_min);
+  drawCentered(b, F_BANNER, 74);
+  char d[40];
+  static const char* MON[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+  static const char* DOW[] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+  snprintf(d, sizeof(d), "%s %d %s %d%s", DOW[t.tm_wday % 7], t.tm_mday,
+           MON[t.tm_mon % 12], 1900 + t.tm_year, sH24 ? "" : (t.tm_hour < 12 ? " am" : " pm"));
+  drawCentered(d, F_BODY, 96);
+  // An APPROX clock is only as good as the last sync — say so rather than implying precision.
+  textAt(gTimeQ == TQ_STALE ? "stale - UP=resync" : "UP=resync", F_BOLD8, 8, 116, GxEPD_BLACK);
+}
+
+// ---- network / OTA ---------------------------------------------------------
+static void drawNet() {
+  int W = display.width();
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt("WIFI / OTA", F_HEAD, 8, 15, GxEPD_WHITE);
+  const char* st = gRadioUp ? "ONLINE" : "OFF";
+  textAt(st, F_BOLD8, W - 8 - (int)textW(st, F_BOLD8), 15, GxEPD_WHITE);
+
+  if (!radioConfigured()) {
+    textAt("No network saved yet.", F_BODY, 8, 46, GxEPD_BLACK);
+    textAt("DOWN = set up Wi-Fi", F_BOLD8, 8, 74, GxEPD_BLACK);
+    textAt("Takes about a minute, phone only.", F_BOLD8, 8, 92, GxEPD_BLACK);
+    return;
+  }
+  char l[48];
+  // Connected: the most useful thing on this screen is a scannable link straight
+  // to the firmware-update page, so nobody has to type an IP or run a CLI.
+  if (gRadioUp && gOtaPct < 0) {
+    char url[48];
+    snprintf(url, sizeof(url), "http://%s/update", WiFi.localIP().toString().c_str());
+    int tx = drawQrAt(url, 4);
+    if (tx > 0) {
+      textAt("Scan to", F_BOLD8, tx, 24, GxEPD_BLACK);
+      textAt("update", F_NAME10, tx, 44, GxEPD_BLACK);
+      textAt(WiFi.localIP().toString().c_str(), F_BOLD8, tx, 64, GxEPD_BLACK);
+      uint32_t left = (RADIO_MAX_MS - (millis() - gRadioSince)) / 1000;
+      snprintf(l, sizeof(l), "off in %lus", (unsigned long)left);
+      textAt(l, F_BOLD8, tx, 82, GxEPD_BLACK);
+      textAt("UP=time sync", F_BOLD8, tx, 100, GxEPD_BLACK);
+      textAt("RT=disconnect", F_BOLD8, tx, 118, GxEPD_BLACK);
+      return;
+    }
+  }
+  if (gOtaPct >= 0) {                                  // OTA in progress
+    snprintf(l, sizeof(l), "UPDATING  %d%%", gOtaPct);
+    drawCentered(l, F_NAME12, 60);
+    int bw = W - 40, bx = 20, by = 74;
+    display.drawRect(bx, by, bw, 14, GxEPD_BLACK);
+    display.fillRect(bx + 2, by + 2, (bw - 4) * gOtaPct / 100, 10, GxEPD_BLACK);
+    textAt("do not unplug", F_BOLD8, 8, 112, GxEPD_BLACK);
+    return;
+  }
+  snprintf(l, sizeof(l), "SSID  %s", WIFI_SSID);       textAt(l, F_BOLD8, 8, 40, GxEPD_BLACK);
+  snprintf(l, sizeof(l), "%s", gNetMsg[0] ? gNetMsg : "idle");
+  textAt(l, F_BODY, 8, 60, GxEPD_BLACK);
+  if (!radioAllowed() && !gRadioUp) {
+    textAt("Battery low - plug in USB", F_BOLD8, 8, 78, GxEPD_BLACK);
+  } else if (gRadioUp) {
+    uint32_t left = (RADIO_MAX_MS - (millis() - gRadioSince)) / 1000;
+    snprintf(l, sizeof(l), "auto-off in %lus%s", (unsigned long)left, gOtaArmed ? "   OTA ARMED" : "");
+    textAt(l, F_BOLD8, 8, 78, GxEPD_BLACK);
+  }
+  textAt(gRadioUp ? "RT=disconnect UP=sync DN=OTA" : "RIGHT=connect",
+         F_BOLD8, 8, 114, GxEPD_BLACK);
+}
+
+// ---- stopwatch / timer -----------------------------------------------------
+static void drawStopwatch() {
+  int W = display.width();
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt("STOPWATCH", F_HEAD, 8, 15, GxEPD_WHITE);
+  const char* st = swRun ? "RUNNING" : (swElapsed() ? "PAUSED" : "READY");
+  textAt(st, F_BOLD8, W - 8 - (int)textW(st, F_BOLD8), 15, GxEPD_WHITE);
+  char b[16]; fmtTime(b, sizeof(b), swElapsed(), true);
+  drawCentered(b, F_BANNER, 76);
+  if (swLap) { char l[28]; fmtTime(b, sizeof(b), swLap, true);
+               snprintf(l, sizeof(l), "Lap  %s", b);
+               textAt(l, F_BOLD8, 8, 98, GxEPD_BLACK); }
+  textAt(swRun ? "RIGHT=stop  LEFT=lap" : "RIGHT=start  DOWN=reset",
+         F_BOLD8, 8, 116, GxEPD_BLACK);
+}
+static void drawTimer() {
+  int W = display.width();
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt("TIMER", F_HEAD, 8, 15, GxEPD_WHITE);
+  const char* st = tmFired ? "DONE" : (tmRun ? "RUNNING" : "SET");
+  textAt(st, F_BOLD8, W - 8 - (int)textW(st, F_BOLD8), 15, GxEPD_WHITE);
+  char b[16]; fmtTime(b, sizeof(b), tmRemainMs > 0 ? (uint32_t)tmRemainMs : 0, false);
+  drawCentered(b, F_BANNER, 78);
+  if (tmFired)      textAt("TIME UP!  RIGHT=again", F_BOLD8, 8, 112, GxEPD_BLACK);
+  else if (tmRun)   textAt("RIGHT=pause  LEFT=reset", F_BOLD8, 8, 112, GxEPD_BLACK);
+  else              textAt("UP/DN set   RIGHT=start", F_BOLD8, 8, 112, GxEPD_BLACK);
+}
+
+// ---- Qwiic scan results (reuses the list chrome) ---------------------------
+static const char* i2cRowLabel(int i, char* b, size_t n) {
+  snprintf(b, n, "0x%02X  %s", gI2cAddr[i], i2cName(gI2cAddr[i]));
+  return b;
+}
+static ListView gI2cView = { 0, 0, 0 };
+static void drawI2c() {
+  gI2cView.n = (int8_t)gI2cN;
+  drawListCb("QWIIC SCAN", gI2cView, "RIGHT=rescan", i2cRowLabel, nullptr);
+  if (gI2cN == 0) {
+    textAt("No I2C devices found", F_BODY, 20, 56, GxEPD_BLACK);
+    textAt("Check IO8/IO9 + 3V3 on the", F_BOLD8, 20, 80, GxEPD_BLACK);
+    textAt("Qwiic connector.", F_BOLD8, 20, 96, GxEPD_BLACK);
+  }
+}
+
+// ===========================================================================
+//  PIPELINE  (tasks pulled from the Onetap Labs dashboard)
+// ===========================================================================
+//  Everything on these screens reads from the NVS cache, never from the
+//  network. A sync is an explicit, separate act — see badgeSync().
+
+// Days since 2020-01-01, matching toDayNumber() on the server. Returns 0 when
+// the clock was never set, which callers read as "can't compute a relative
+// date" and fall back to absolute ones.
+static const uint32_t DAY_EPOCH = 1577836800UL;   // 2020-01-01T00:00:00Z
+static uint16_t todayDay() {
+  if (gTimeQ == TQ_NONE) return 0;
+  time_t now = time(nullptr);
+  if (now < (time_t)DAY_EPOCH) return 0;
+  return (uint16_t)(((uint32_t)now - DAY_EPOCH) / 86400UL);
+}
+
+// The value column: short enough for ~40 px, and honest about a stale clock.
+static const char* dueLabel(uint16_t due, char* b, size_t n) {
+  if (due == 0) return "--";
+  uint16_t today = todayDay();
+  if (today == 0) {                    // no clock: absolute date beats a wrong "in 3d"
+    time_t t = (time_t)DAY_EPOCH + (time_t)due * 86400;
+    struct tm tmv; gmtime_r(&t, &tmv);
+    snprintf(b, n, "%d/%d", tmv.tm_mon + 1, tmv.tm_mday);
+    return b;
+  }
+  int d = (int)due - (int)today;
+  if (d <  0) { snprintf(b, n, "%dd ago", -d); return b; }
+  if (d == 0) return "Today";
+  if (d == 1) return "Tmrw";
+  if (d <= 30) { snprintf(b, n, "%dd", d); return b; }
+  time_t t = (time_t)DAY_EPOCH + (time_t)due * 86400;
+  struct tm tmv; gmtime_r(&t, &tmv);
+  snprintf(b, n, "%d/%d", tmv.tm_mon + 1, tmv.tm_mday);
+  return b;
+}
+
+// drawListCb does NOT clip: setTextWrap(false) stops wrapping, but a long label
+// runs straight underneath the right-aligned value column. So measure and cut.
+static const char* fitEllipsis(const char* s, const GFXfont* f, int maxW,
+                               char* b, size_t n) {
+  if ((int)textW(s, f) <= maxW) return s;
+  strlcpy(b, s, n);
+  int len = (int)strlen(b);
+  // Overwrite the last character with the truncation marker and keep shrinking.
+  // '~' rather than '...' because three dots cost three glyph widths on a panel
+  // where the whole label budget is ~25 characters.
+  while (len > 1) {
+    len--;
+    b[len]     = '~';                    // len < strlen(b) <= n-1, so len+1 <= n-1
+    b[len + 1] = 0;
+    if ((int)textW(b, f) <= maxW) break;
+  }
+  return b;
+}
+
+// Returns the FULL label. drawListCb clips it, because only drawListCb knows how
+// wide the due-date column turned out to be on this particular row — a fixed
+// budget here was guesswork, and it was wrong for every row whose date was
+// wider than "--".
+//
+// b/n are ignored: the composed string is longer than the scratch buffer
+// drawListCb hands out, so it lives in a static instead. Safe because drawing
+// is single-threaded, synchronous, and the caller uses the result immediately.
+static const char* pipeRowLabel(int i, char*, size_t) {
+  static char raw[88];
+  const PipeTask& t = gPipe.t[i];
+  // Project first: on a five-row screen, knowing which pipeline a thing belongs
+  // to is usually the difference between recognising it and not.
+  if (t.project[0]) snprintf(raw, sizeof(raw), "%s - %s", t.project, t.title);
+  else              snprintf(raw, sizeof(raw), "%s", t.title);
+  return raw;
+}
+static const char* pipeRowValue(int i, char* b, size_t n) {
+  return dueLabel(gPipe.t[i].due, b, n);
+}
+
+// Age of the cache, for the header hint. Blank when the clock can't tell us.
+static const char* syncAgeShort(char* b, size_t n) {
+  if (!gPipe.syncedAt || gTimeQ == TQ_NONE) { b[0] = 0; return b; }
+  time_t now = time(nullptr);
+  if (now <= (time_t)gPipe.syncedAt) { snprintf(b, n, "now"); return b; }
+  uint32_t s = (uint32_t)(now - (time_t)gPipe.syncedAt);
+  if (s < 3600)   snprintf(b, n, "%lum", (unsigned long)(s / 60));
+  else if (s < 86400) snprintf(b, n, "%luh", (unsigned long)(s / 3600));
+  else            snprintf(b, n, "%lud", (unsigned long)(s / 86400));
+  return b;
+}
+
+static void drawPipeline() {
+  // Unpaired and empty states are full-screen explainers rather than an empty
+  // list, because an empty list with no explanation reads as a bug.
+  if (!badgePaired()) {
+    display.fillRect(0, 0, display.width(), 22, GxEPD_BLACK);
+    textAt("PIPELINE", F_HEAD, 8, 15, GxEPD_WHITE);
+    textAt("Badge not paired.", F_BODY, 8, 48, GxEPD_BLACK);
+    textAt("Menu > Tools > Pair Badge", F_BOLD8, 8, 72, GxEPD_BLACK);
+    textAt("Links this badge to your", F_BOLD8, 8, 90, GxEPD_BLACK);
+    textAt("dashboard account.", F_BOLD8, 8, 106, GxEPD_BLACK);
+    return;
+  }
+
+  char hint[16], age[8];
+  syncAgeShort(age, sizeof(age));
+  if (gPipe.total > gPipe.n) snprintf(hint, sizeof(hint), "%u/%u %s", gPipe.n, gPipe.total, age);
+  else                       snprintf(hint, sizeof(hint), "%u %s", gPipe.n, age);
+
+  gPipeView.n = (int8_t)gPipe.n;
+  if (gPipeView.sel >= gPipeView.n) gPipeView.sel = gPipeView.n ? (int8_t)(gPipeView.n - 1) : 0;
+  drawListCb("PIPELINE", gPipeView, hint, pipeRowLabel, pipeRowValue);
+
+  if (gPipe.n == 0) {
+    if (gPipe.syncedAt) {
+      textAt("Nothing assigned.", F_BODY, 20, 56, GxEPD_BLACK);
+      textAt("You're clear.", F_BOLD8, 20, 80, GxEPD_BLACK);
+    } else {
+      textAt("Not synced yet.", F_BODY, 20, 56, GxEPD_BLACK);
+      textAt("LEFT = sync now (needs USB)", F_BOLD8, 20, 80, GxEPD_BLACK);
+    }
+    if (gSyncMsg[0]) textAt(gSyncMsg, F_BOLD8, 20, 100, GxEPD_BLACK);
+  }
+}
+
+// Word-wrapped block, for the one screen with room for prose.
+static void drawWrapped(const char* s, const GFXfont* f, int x, int y,
+                        int maxW, int lineH, int maxLines) {
+  char line[64]; int li = 0, lines = 0;
+  const char* p = s;
+  while (*p && lines < maxLines) {
+    const char* sp = strchr(p, ' ');
+    int wlen = sp ? (int)(sp - p) : (int)strlen(p);
+    if (wlen > (int)sizeof(line) - 2) wlen = (int)sizeof(line) - 2;
+    char cand[64];
+    snprintf(cand, sizeof(cand), "%.*s%s%.*s", li, line, li ? " " : "", wlen, p);
+    if ((int)textW(cand, f) > maxW && li) {           // commit and start a new line
+      textAt(line, f, x, y + lines * lineH, GxEPD_BLACK);
+      lines++; li = 0;
+      snprintf(line, sizeof(line), "%.*s", wlen, p);
+      li = (int)strlen(line);
+    } else {
+      strlcpy(line, cand, sizeof(line));
+      li = (int)strlen(line);
+    }
+    p += wlen;
+    while (*p == ' ') p++;
+  }
+  if (li && lines < maxLines) textAt(line, f, x, y + lines * lineH, GxEPD_BLACK);
+}
+
+// ---- sync progress screen ---------------------------------------------------
+// Shown only for a sync the user asked for. It exists because e-paper gives no
+// other signal that work is happening: no backlight, no spinner, and the last
+// frame stays perfectly readable while the radio blocks for ten seconds. Without
+// this, pressing LEFT looks exactly like pressing a dead button.
+static void drawSync() {
+  int W = display.width();
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt("SYNC", F_HEAD, 8, 15, GxEPD_WHITE);
+  if (gSyncStepN) {
+    char c[8];
+    snprintf(c, sizeof(c), "%u/%u", gSyncStepN, SYNC_STEPS);
+    textAt(c, F_BOLD8, W - 8 - (int)textW(c, F_BOLD8), 15, GxEPD_WHITE);
+  }
+
+  char b[64];
+  textAt(fitEllipsis(gSyncStepLbl, F_NAME10, W - 16, b, sizeof(b)),
+         F_NAME10, 8, 50, GxEPD_BLACK);
+  if (gSyncStepDet[0])
+    textAt(fitEllipsis(gSyncStepDet, F_BOLD8, W - 16, b, sizeof(b)),
+           F_BOLD8, 8, 70, GxEPD_BLACK);
+
+  // Segmented bar rather than a spinner: a partial refresh is ~0.5 s, so any
+  // animation would be a slideshow. Discrete filled blocks read correctly at
+  // that rate and also survive being frozen on a failure.
+  const int gap = 4, segW = (W - 16 - gap * (SYNC_STEPS - 1)) / SYNC_STEPS;
+  for (int i = 0; i < SYNC_STEPS; ++i) {
+    int x = 8 + i * (segW + gap);
+    display.drawRect(x, 84, segW, 9, GxEPD_BLACK);
+    if (i < gSyncStepN) display.fillRect(x + 2, 86, segW - 4, 5, GxEPD_BLACK);
+  }
+
+  // The last frame stays on the glass for the moment before the list returns, so
+  // it has to say how it ended rather than still claiming to be working.
+  if (gSyncStepN >= SYNC_STEPS)
+    textAt(gSyncFailed ? "Showing the cached list" : "Up to date",
+           F_BOLD8, 8, 112, GxEPD_BLACK);
+  else
+    textAt("Working...", F_BOLD8, 8, 112, GxEPD_BLACK);
+}
+// Sync blocks the loop, so no key can arrive while this screen is up. Present
+// only because SCREENS[] requires a handler for every state.
+static void keySync(int, bool) {}
+
+// ---- firmware update screen -------------------------------------------------
+// One screen, six phases. The prompt line at y=112 is the only thing that tells
+// the wearer what a button does, so every phase sets it — including the ones
+// where the answer is "nothing, wait".
+static void drawFwUp() {
+  int W = display.width();
+  char b[64];
+
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt("UPDATE", F_HEAD, 8, 15, GxEPD_WHITE);
+  // Right side of the header carries the number that matters for the phase:
+  // the percentage while downloading, the running version the rest of the time.
+  if (gFwPhase == FW_INSTALLING) snprintf(b, sizeof(b), "%u%%", gFwPct);
+  else                           snprintf(b, sizeof(b), "v%s", FW_SEMVER);
+  textAt(b, F_BOLD8, W - 8 - (int)textW(b, F_BOLD8), 15, GxEPD_WHITE);
+
+  switch (gFwPhase) {
+    case FW_IDLE:
+      textAt("Check the dashboard for", F_BODY, 8, 46, GxEPD_BLACK);
+      textAt("newer firmware.", F_BODY, 8, 66, GxEPD_BLACK);
+      textAt(badgePaired() ? "RIGHT = check    HOME = back"
+                           : "Not paired - Tools > Pair Badge",
+             F_BOLD8, 8, 112, GxEPD_BLACK);
+      break;
+
+    case FW_CHECKING:
+      textAt("Checking...", F_NAME10, 8, 52, GxEPD_BLACK);
+      textAt(fitEllipsis(gFwMsg, F_BOLD8, W - 16, b, sizeof(b)), F_BOLD8, 8, 74, GxEPD_BLACK);
+      textAt("Please wait", F_BOLD8, 8, 112, GxEPD_BLACK);
+      break;
+
+    case FW_UPTODATE:
+      textAt("Up to date", F_NAME11, 8, 54, GxEPD_BLACK);
+      snprintf(b, sizeof(b), "Running %s", FW_VERSION);
+      textAt(b, F_BOLD8, 8, 76, GxEPD_BLACK);
+      textAt("RIGHT = check again  HOME = back", F_BOLD8, 8, 112, GxEPD_BLACK);
+      break;
+
+    case FW_AVAILABLE: {
+      // Composed into its own buffer: fitEllipsis copies source into scratch, so
+      // passing the same array as both would have it read what it is writing.
+      char head[64];
+      snprintf(head, sizeof(head), "%s available", gFwLabel);
+      textAt(fitEllipsis(head, F_NAME10, W - 16, b, sizeof(b)), F_NAME10, 8, 44, GxEPD_BLACK);
+      // Notes where they fit, size where they don't — either way the wearer gets
+      // one concrete fact before committing to a minute of radio.
+      int y = 62;
+      for (uint8_t i = 0; i < gFwNoteN && y <= 94; ++i, y += 15)
+        textAt(fitEllipsis(gFwNotes[i], F_BOLD8, W - 22, b, sizeof(b)), F_BOLD8, 14, y, GxEPD_BLACK);
+      if (!gFwNoteN) {
+        snprintf(b, sizeof(b), "%u KB download", (unsigned)(gFwBytes / 1024));
+        textAt(b, F_BOLD8, 8, 66, GxEPD_BLACK);
+      }
+      textAt("RIGHT = install   HOME = later", F_BOLD8, 8, 112, GxEPD_BLACK);
+      break;
+    }
+
+    case FW_INSTALLING: {
+      textAt(fitEllipsis(gFwMsg, F_NAME10, W - 16, b, sizeof(b)), F_NAME10, 8, 46, GxEPD_BLACK);
+      snprintf(b, sizeof(b), "%s  -  %u of %u KB", gFwVer,
+               (unsigned)((uint64_t)gFwBytes * gFwPct / 100 / 1024),
+               (unsigned)(gFwBytes / 1024));
+      textAt(b, F_BOLD8, 8, 66, GxEPD_BLACK);
+
+      const int barX = 8, barW = W - 16;
+      display.drawRect(barX, 78, barW, 12, GxEPD_BLACK);
+      int fill = (barW - 4) * gFwPct / 100;
+      if (fill > 0) display.fillRect(barX + 2, 80, fill, 8, GxEPD_BLACK);
+
+      // The one instruction that matters. Pulling the cable here does not brick
+      // the badge — the old image is still the one it boots — but it does throw
+      // the download away, and saying so is cheaper than explaining afterwards.
+      textAt("Keep it plugged in", F_BOLD8, 8, 112, GxEPD_BLACK);
+      break;
+    }
+
+    case FW_DONE:
+      textAt("Installed", F_NAME11, 8, 54, GxEPD_BLACK);
+      snprintf(b, sizeof(b), "Restarting into %s", gFwVer);
+      textAt(b, F_BOLD8, 8, 76, GxEPD_BLACK);
+      textAt("Do not unplug", F_BOLD8, 8, 112, GxEPD_BLACK);
+      break;
+
+    case FW_FAIL:
+      textAt("Update failed", F_NAME10, 8, 46, GxEPD_BLACK);
+      textAt(fitEllipsis(gFwMsg, F_BOLD8, W - 16, b, sizeof(b)), F_BOLD8, 8, 68, GxEPD_BLACK);
+      // Worth saying outright: nothing was lost. The badge is running exactly
+      // the firmware it was running before, because the boot partition is only
+      // switched after the image has already verified.
+      textAt("Still on the old version.", F_BOLD8, 8, 88, GxEPD_BLACK);
+      textAt("RIGHT = retry    HOME = back", F_BOLD8, 8, 112, GxEPD_BLACK);
+      break;
+  }
+}
+
+static const char* const ST_NAMES[]   = { "To do", "In progress", "In review", "Done" };
+static const char* const PRIO_NAMES[] = { "Low", "Medium", "High" };
+
+static void drawTask() {
+  if (gPipeSel < 0 || gPipeSel >= gPipe.n) { drawPipeline(); return; }
+  const PipeTask& t = gPipe.t[gPipeSel];
+  int W = display.width();
+
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  char hd[24]; snprintf(hd, sizeof(hd), "%d of %u", gPipeSel + 1, gPipe.n);
+  textAt("TASK", F_HEAD, 8, 15, GxEPD_WHITE);
+  textAt(hd, F_BOLD8, W - 8 - (int)textW(hd, F_BOLD8), 15, GxEPD_WHITE);
+
+  drawWrapped(t.title, F_BODY, 8, 40, W - 16, 16, 3);
+
+  display.drawFastHLine(8, 92, W - 16, GxEPD_BLACK);
+  char l[64], db[16];
+  snprintf(l, sizeof(l), "%s", t.project[0] ? t.project : "(no project)");
+  textAt(l, F_BOLD8, 8, 106, GxEPD_BLACK);
+  snprintf(l, sizeof(l), "%s  %s  %s",
+           dueLabel(t.due, db, sizeof(db)),
+           ST_NAMES[t.status < 4 ? t.status : 0],
+           PRIO_NAMES[t.prio < 3 ? t.prio : 1]);
+  textAt(l, F_BOLD8, W - 8 - (int)textW(l, F_BOLD8), 106, GxEPD_BLACK);
+}
+
+// Home page 3. Deliberately uses ABSOLUTE dates, not relative ones: deep sleep
+// parks on the start page and that image then sits on the glass for hours or
+// days, so "due in 2 days" would quietly become a lie. A date cannot go stale.
+static void drawPipeSummary() {
+  int W = display.width();
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt("PIPELINE", F_HEAD, 8, 15, GxEPD_WHITE);
+  char pb[8]; snprintf(pb, sizeof(pb), "%d%%", gPct);
+  textAt(pb, F_BOLD8, W - 8 - (int)textW(pb, F_BOLD8), 15, GxEPD_WHITE);
+
+  if (!badgePaired() || gPipe.n == 0) {
+    drawCentered(badgePaired() ? "Nothing assigned" : "Not paired", F_NAME11, 66);
+    textAt(badgePaired() ? "You're clear." : "Tools > Pair Badge",
+           F_BOLD8, 8, 110, GxEPD_BLACK);
+    return;
+  }
+
+  // Big number: how many are open. That is the one fact worth reading across a
+  // room, which is what a badge is for.
+  char big[8]; snprintf(big, sizeof(big), "%u", gPipe.total ? gPipe.total : gPipe.n);
+  textAt(big, F_BANNER, 8, 74, GxEPD_BLACK);
+  int bx = 8 + (int)textW(big, F_BANNER) + 10;
+  textAt("open", F_BODY, bx, 56, GxEPD_BLACK);
+  textAt("tasks", F_BODY, bx, 74, GxEPD_BLACK);
+
+  display.drawFastHLine(8, 84, W - 16, GxEPD_BLACK);
+  textAt("NEXT", F_BOLD8, 8, 100, GxEPD_BLACK);
+
+  const PipeTask& t = gPipe.t[0];
+  char lb[48];
+  textAt(fitEllipsis(t.title, F_BOLD8, W - 60, lb, sizeof(lb)), F_BOLD8, 44, 100, GxEPD_BLACK);
+  if (t.due) {
+    time_t tt = (time_t)DAY_EPOCH + (time_t)t.due * 86400;
+    struct tm tmv; gmtime_r(&tt, &tmv);
+    char db[16]; snprintf(db, sizeof(db), "due %d/%d", tmv.tm_mon + 1, tmv.tm_mday);
+    textAt(db, F_BOLD8, 8, 118, GxEPD_BLACK);
+  } else {
+    textAt("no due date", F_BOLD8, 8, 118, GxEPD_BLACK);
+  }
+  char age[8];
+  if (syncAgeShort(age, sizeof(age))[0]) {
+    char sa[24]; snprintf(sa, sizeof(sa), "synced %s", age);
+    textAt(sa, F_BOLD8, W - 8 - (int)textW(sa, F_BOLD8), 118, GxEPD_BLACK);
+  }
+}
+
+// ---- pairing (RFC 8628 device authorization grant) --------------------------
+//  The badge has five buttons and no keyboard, so it cannot be handed a
+//  password. Instead it shows a code plus a QR, and a phone that is already
+//  signed in to the dashboard claims it.
+enum PairPhase : uint8_t { PP_IDLE, PP_STARTING, PP_WAITING, PP_CLAIMED, PP_DONE, PP_FAIL };
+static PairPhase gPairPhase = PP_IDLE;
+static char gPairCode[16]  = "";
+static char gPairUrl[80]   = "";
+static char gPairWho[40]   = "";
+static char gPairMsg[40]   = "";
+static char gPairDevCode[64] = "";
+static int  gPairInterval  = 5;
+
+// The badge's own identity on the wire. Not a credential — it authenticates
+// nothing; it only lets the claim page ask "is this the badge in your hand?".
+static void badgeSerial(char* out, size_t n) {
+  uint64_t mac = ESP.getEfuseMac();
+  snprintf(out, n, "%02X:%02X:%02X:%02X:%02X:%02X",
+           (uint8_t)(mac >> 40), (uint8_t)(mac >> 32), (uint8_t)(mac >> 24),
+           (uint8_t)(mac >> 16), (uint8_t)(mac >> 8),  (uint8_t)mac);
+}
+
+static void drawPair() {
+  int W = display.width();
+
+  if (gPairPhase == PP_IDLE || gPairPhase == PP_FAIL) {
+    display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+    textAt("PAIR BADGE", F_HEAD, 8, 15, GxEPD_WHITE);
+    if (badgePaired() && gPairPhase == PP_IDLE) {
+      textAt("Already paired to", F_BODY, 8, 44, GxEPD_BLACK);
+      textAt(gCardName, F_NAME10, 8, 66, GxEPD_BLACK);
+      textAt("RIGHT = pair again  HOME = back", F_BOLD8, 8, 112, GxEPD_BLACK);
+      return;
+    }
+    if (gPairMsg[0]) textAt(gPairMsg, F_BODY, 8, 44, GxEPD_BLACK);
+    else             textAt("Links this badge to you.", F_BODY, 8, 44, GxEPD_BLACK);
+    textAt("You'll scan a code with your", F_BOLD8, 8, 68, GxEPD_BLACK);
+    textAt("phone and tap Pair.", F_BOLD8, 8, 84, GxEPD_BLACK);
+    textAt("RIGHT = start    HOME = back", F_BOLD8, 8, 112, GxEPD_BLACK);
+    return;
+  }
+
+  if (gPairPhase == PP_STARTING) {
+    drawCentered("Connecting...", F_NAME11, 66);
+    return;
+  }
+
+  if (gPairPhase == PP_CLAIMED) {
+    // The second step, and the reason it exists: the code above is displayed on
+    // a screen readable across a room, so a claim alone must not release the
+    // token. Confirming here proves whoever accepted it is holding the badge.
+    display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+    textAt("CONFIRM", F_HEAD, 8, 15, GxEPD_WHITE);
+    textAt("Pair with", F_BODY, 8, 46, GxEPD_BLACK);
+    textAt(gPairWho, F_NAME11, 8, 74, GxEPD_BLACK);
+    textAt("RIGHT = yes     HOME = no", F_BOLD8, 8, 112, GxEPD_BLACK);
+    return;
+  }
+
+  if (gPairPhase == PP_DONE) {
+    display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+    textAt("PAIRED", F_HEAD, 8, 15, GxEPD_WHITE);
+    textAt(gCardName, F_NAME11, 8, 52, GxEPD_BLACK);
+    textAt(gCardTitle, F_BODY, 8, 76, GxEPD_BLACK);
+    textAt("HOME = done", F_BOLD8, 8, 112, GxEPD_BLACK);
+    return;
+  }
+
+  // PP_WAITING: QR on the left, code and instructions on the right.
+  int tx = drawQrAt(gPairUrl, 4);
+  if (tx < 0) {
+    // Payload too long to render at a scannable size — fall back to the code in
+    // large type with the URL spelled out, rather than an unreadable QR.
+    tx = 8;
+    textAt("Go to", F_BOLD8, 8, 24, GxEPD_BLACK);
+    textAt(gPairUrl, F_BOLD8, 8, 40, GxEPD_BLACK);
+    textAt(gPairCode, F_BANNER, 8, 84, GxEPD_BLACK);
+    textAt("HOME = cancel", F_BOLD8, 8, 116, GxEPD_BLACK);
+    return;
+  }
+  textAt("1. Scan", F_BOLD8, tx, 24, GxEPD_BLACK);
+  textAt("2. Tap Pair", F_BOLD8, tx, 40, GxEPD_BLACK);
+  textAt(gPairCode, F_NAME10, tx, 68, GxEPD_BLACK);
+  if (gPairMsg[0]) textAt(gPairMsg, F_BOLD8, tx, 92, GxEPD_BLACK);
+  textAt("HOME = cancel", F_BOLD8, tx, 116, GxEPD_BLACK);
+}
+
+static void drawPages() {
+  switch (gPage) {
+    case 0:  drawIdCard();      break;
+    case 1:  drawBanner();      break;
+    case 2:  drawAuth();        break;
+    default: drawPipeSummary(); break;
+  }
+}
+
+// ===========================================================================
+//  Navigation
+// ===========================================================================
+static void gotoState(State s) { gState = s; renderUI(); }   // state entry is always full
+static void gotoPage(int p) {
+  gPage = ((p % NUM_PAGES) + NUM_PAGES) % NUM_PAGES;
+  if (gPage == 0) battRead();
+  gotoState(ST_PAGES);
+}
+static void openMenu(MenuId id = MENU_ROOT) { gMenuId = id; gotoState(ST_MENU); }
+// Moving the selection: full is crisp but ~1.7 s; partial repaints only the rows
+// band (~0.4 s). Toggleable so this can be judged on the hardware.
+static void renderMenuMove() {
+  if (gMenuFullRefresh) renderUI();
+  else renderRegion(0, LIST_Y0 - 16, display.width(), LIST_ROWS * LIST_DY + 4);
+}
+static void launchSelected() {
+  int sel = gMenuView[gMenuId].sel;
+  switch (gMenuId) {
+    case MENU_ROOT:
+      if      (sel == 0) { gPipeView.sel = gPipeView.top = 0; gotoState(ST_PIPELINE); }
+      else if (sel == 1) openMenu(MENU_GAMES);
+      else if (sel == 2) openMenu(MENU_TOOLS);
+      else if (sel == 3) gotoState(ST_SETTINGS);
+      else               gotoPage(0);
+      break;
+    case MENU_GAMES:
+      if      (sel == 0) { g2048Reset();             gotoState(ST_2048); }
+      else if (sel == 1) { snkReset();               gotoState(ST_SNAKE); }
+      else if (sel == 2) { tttReset();               gotoState(ST_TTT);  }
+      else if (sel == 3) { lifeSeedPattern(lifeSeed); gotoState(ST_LIFE); }
+      else if (sel == 4) { simonReset();             gotoState(ST_SIMON); }
+      else if (sel == 5) { gDie = (int)random(1, 7); gotoState(ST_DICE); }
+      else if (sel == 6) { hiloReset();              gotoState(ST_HILO); }
+      else               openMenu(MENU_ROOT);
+      break;
+    case MENU_TOOLS:
+      if      (sel == 0) { gotoState(ST_QR); }
+      else if (sel == 1) { gotoState(ST_CLOCK); }
+      else if (sel == 2) { swReset();  gotoState(ST_STOPWATCH); }
+      else if (sel == 3) { tmReset();  gotoState(ST_TIMER); }
+      else if (sel == 4) { i2cScan(); gI2cView.sel = gI2cView.top = 0; gotoState(ST_I2C); }
+      else if (sel == 5) { gotoState(ST_SETUP); }
+      else if (sel == 6) { gNetMsg[0] = 0; gotoState(ST_NET); }
+      else if (sel == 7) { battRead(); gSysPage = 0; gotoState(ST_SYSINFO); }
+      else if (sel == 8) { gHwView.sel = gHwView.top = 0; gotoState(ST_HWINFO); }
+      else if (sel == 9) { battRead(); gotoState(ST_BATTADV); }
+      else if (sel == 10) { gPairPhase = PP_IDLE; gPairMsg[0] = 0; gotoState(ST_PAIR); }
+      else if (sel == 11) { gFwPhase = FW_IDLE; gFwMsg[0] = 0; gotoState(ST_FWUP); }
+      else               openMenu(MENU_ROOT);
+      break;
+    default: break;
+  }
+}
+
+// ===========================================================================
+//  Per-screen key handlers   (idx: B_HOME/B_LEFT/B_RIGHT/B_UP/B_DOWN)
+// ===========================================================================
+static void keyPages(int idx, bool) {
+  if      (idx == B_HOME)  gotoPage(0);
+  else if (idx == B_RIGHT) gotoPage(gPage + 1);
+  else if (idx == B_LEFT || idx == B_UP) gotoPage(gPage - 1);
+  else if (idx == B_DOWN)  openMenu();
+}
+static void keyMenu(int idx, bool) {
+  ListView& v = gMenuView[gMenuId];
+  if      (idx == B_UP)    { listMove(v, -1); renderMenuMove(); }
+  else if (idx == B_DOWN)  { listMove(v, +1); renderMenuMove(); }
+  else if (idx == B_RIGHT) launchSelected();
+  // LEFT/HOME step back up one level; from the root that means out to the card.
+  else if (idx == B_LEFT || idx == B_HOME) {
+    if (gMenuId == MENU_ROOT) gotoPage(0);
+    else                      openMenu(MENU_ROOT);
+  }
+}
+static void keySettings(int idx, bool) {
+  const SettingDef& s = SETTINGS[gSettingsView.sel];
+  if (idx == B_UP)        { listMove(gSettingsView, -1); renderMenuMove(); return; }
+  if (idx == B_DOWN)      { listMove(gSettingsView, +1); renderMenuMove(); return; }
+  if (idx == B_HOME || (idx == B_LEFT && s.kind == SK_ACTION)) {
+    settingsSave(); openMenu(MENU_ROOT); return;            // commit once, on exit
+  }
+  if (idx == B_RIGHT && s.kind == SK_ACTION) { settingsSave(); openMenu(MENU_ROOT); return; }
+  if (!s.value) return;
+  int delta = (idx == B_RIGHT) ? +1 : (idx == B_LEFT) ? -1 : 0;
+  if (!delta) return;
+  if (s.kind == SK_INT) {                // numeric: step and CLAMP (wrapping a tz is nonsense)
+    int nv = *s.value + delta * s.step;
+    *s.value = (int16_t)constrain(nv, (int)s.lo, (int)s.hi);
+  } else {                               // bool/enum: wrap
+    int span = s.hi - s.lo + 1;
+    *s.value = (int16_t)(s.lo + (((*s.value - s.lo) + delta) % span + span) % span);
+  }
+  settingsApply();                       // live preview (sound/sleep/refresh) before saving
+  renderMenuMove();
+}
+static void keyTTT(int idx, bool) {
+  if      (idx == B_HOME)  openMenu();
+  else if (tttWinner)      { if (idx == B_RIGHT) { tttReset(); renderGame(); } }
+  else if (idx == B_LEFT)  { tttCur = (tttCur + 8) % 9; renderGame(); }
+  else if (idx == B_RIGHT) { tttCur = (tttCur + 1) % 9; renderGame(); }
+  else if (idx == B_UP || idx == B_DOWN) { tttPlace(); renderGame(); }
+}
+static void keyDice(int idx, bool) {
+  if (idx == B_HOME) openMenu();
+  else { gDie = (int)random(1, 7); renderGame(); gameTone(2730, 40); }
+}
+static void keyHiLo(int idx, bool) {
+  if      (idx == B_HOME)  openMenu();
+  else if (idx == B_UP)    { hiloGuess(true);  renderGame(); }
+  else if (idx == B_DOWN)  { hiloGuess(false); renderGame(); }
+  else if (idx == B_RIGHT || idx == B_LEFT) { if (hiloOver) { hiloReset(); renderGame(); } }
+}
+static void keyQr(int idx, bool) {
+  if      (idx == B_HOME)  openMenu(MENU_TOOLS);
+  else if (idx == B_RIGHT) { gQrSel = (gQrSel + 1) % QR_N;         renderUI(); }
+  else if (idx == B_LEFT)  { gQrSel = (gQrSel + QR_N - 1) % QR_N;  renderUI(); }
+}
+static void keyI2c(int idx, bool) {
+  if      (idx == B_HOME)  openMenu(MENU_TOOLS);
+  else if (idx == B_RIGHT) { i2cScan(); gI2cView.sel = gI2cView.top = 0; renderUI(); }
+  else if (idx == B_UP)    { if (gI2cN) { listMove(gI2cView, -1); renderMenuMove(); } }
+  else if (idx == B_DOWN)  { if (gI2cN) { listMove(gI2cView, +1); renderMenuMove(); } }
+}
+static void keyHwInfo(int idx, bool) {
+  if      (idx == B_HOME)  openMenu(MENU_TOOLS);
+  else if (idx == B_UP)    { listMove(gHwView, -1); renderMenuMove(); }
+  else if (idx == B_DOWN)  { listMove(gHwView, +1); renderMenuMove(); }
+  else if (idx == B_RIGHT) {
+    if (gHwView.sel == HW_BACK) openMenu(MENU_TOOLS);
+    else                        renderUI();          // re-sample the live counters
+  } else if (idx == B_LEFT) openMenu(MENU_TOOLS);
+}
+static void keyBattAdv(int idx, bool) {
+  if (idx == B_HOME) openMenu(MENU_TOOLS);
+  else               { battRead(); renderUI(); }      // any other key = refresh
+}
+static void keySysInfo(int idx, bool) {
+  if      (idx == B_HOME)  openMenu(MENU_TOOLS);
+  else if (idx == B_RIGHT) { gSysPage = (gSysPage + 1) % SYS_PAGES; renderUI(); }
+  else if (idx == B_LEFT)  { gSysPage = (gSysPage + SYS_PAGES - 1) % SYS_PAGES; renderUI(); }
+  else                     { battRead(); renderUI(); }              // UP/DOWN = refresh
+}
+
+static void flushButtons();     // fwd: defined near loop(), used by the blocking animations
+
+static void key2048(int idx, bool) {
+  if (idx == B_HOME) { openMenu(MENU_GAMES); return; }
+  if (g2048Over) { if (idx == B_RIGHT) { g2048Reset(); renderGame(); } return; }
+  int dir = (idx == B_LEFT) ? 0 : (idx == B_RIGHT) ? 1 : (idx == B_UP) ? 2 : 3;
+  uint32_t before = g2048Score;
+  if (!g2048Do(dir)) return;                       // illegal: leave the screen alone
+  renderGame();
+  if (g2048Score != before) gameTone(2800, 35);    // tone AFTER the refresh, never during
+  if (g2048Over) alarmTone(1);
+}
+static void keySnake(int idx, bool) {
+  if (idx == B_HOME) { openMenu(MENU_GAMES); return; }
+  if (snkDead) { if (idx == B_RIGHT) { snkReset(); renderGame(); } return; }
+  int d = (idx == B_RIGHT) ? 0 : (idx == B_DOWN) ? 1 : (idx == B_LEFT) ? 2 : 3;
+  snkTurn(d);
+  renderGame();
+}
+// Blocking autoplay — must poll for its own abort key, since loop() isn't running.
+static void lifeRun(int gens) {
+  for (int i = 0; i < gens; ++i) {
+    lifeStep();
+    renderGame();
+    bool abort = false;
+    for (int b = 0; b < BUTTON_COUNT; ++b) if (digitalRead(BUTTON_PINS[b]) == LOW) abort = true;
+    if (abort) break;
+  }
+  flushButtons();
+}
+static void keyLife(int idx, bool) {
+  if      (idx == B_HOME)  openMenu(MENU_GAMES);
+  else if (idx == B_RIGHT) { lifeStep(); renderGame(); }
+  else if (idx == B_UP)    { lifeSeed = (lifeSeed + 1) % 3; lifeSeedPattern(lifeSeed); renderGame(); }
+  else if (idx == B_LEFT)  { lifeClear(); renderGame(); }
+  else if (idx == B_DOWN)  lifeRun(LIFEGEN_N[constrain((int)sLifeGens, 0, 3)]);
+}
+// Plays the sequence back. Only re-renders an "off" frame when the next pad repeats
+// the current one — otherwise the next pad's frame clears the old highlight anyway,
+// which halves the refreshes on a slow panel.
+static void simonPlayback() {
+  simonShowing = true;
+  for (int i = 0; i < simonLen; ++i) {
+    simonFlash = simonSeq[i];
+    renderGame();
+    gameTone(SIMON_TONE[simonSeq[i]], 180);
+    if (i + 1 < simonLen && simonSeq[i + 1] == simonSeq[i]) {
+      simonFlash = -1; renderGame(); delay(90);
+    }
+    bool abort = false;                            // any press skips the rest
+    for (int b = 0; b < BUTTON_COUNT; ++b) if (digitalRead(BUTTON_PINS[b]) == LOW) abort = true;
+    if (abort) break;
+  }
+  simonFlash = -1; simonShowing = false; simonPos = 0;
+  renderGame();
+  flushButtons();                                  // drop presses made during playback
+}
+static void simonNextRound() {
+  if (simonLen < (int)sizeof(simonSeq)) simonSeq[simonLen++] = (uint8_t)random(0, 4);
+  simonPlayback();
+}
+static void simonInput(int pad) {
+  if (simonOver)        { simonReset(); simonNextRound(); return; }
+  if (simonLen == 0)    { simonNextRound(); return; }
+  if (simonShowing)     return;
+  gameTone(SIMON_TONE[pad], 110);
+  if (simonSeq[simonPos] != pad) {                 // wrong pad
+    simonOver = true; renderGame(); alarmTone(1); return;
+  }
+  if (++simonPos >= simonLen) {                    // round cleared
+    if (simonLen > simonBest) simonBest = simonLen;
+    delay(250);
+    simonNextRound();
+  } else renderGame();
+}
+static void keySimon(int idx, bool) {
+  if (idx == B_HOME) { openMenu(MENU_GAMES); return; }
+  int pad = (idx == B_UP) ? 0 : (idx == B_LEFT) ? 1 : (idx == B_RIGHT) ? 2 : 3;
+  simonInput(pad);
+}
+
+// OTA is deliberately user-initiated and time-boxed, never a background service:
+// a light-sleeping badge is unreachable on the network anyway, so a "always
+// listening" OTA would just be a battery leak that never works.
+static void otaArm() {
+  if (!gRadioUp || gOtaArmed) return;
+  ArduinoOTA.setHostname(OTA_HOST);
+  if (strlen(OTA_PASS)) ArduinoOTA.setPassword(OTA_PASS);
+  ArduinoOTA.onStart([]() { gOtaPct = 0; renderUI(); });
+  ArduinoOTA.onProgress([](unsigned int c, unsigned int t) {
+    int p = t ? (int)((uint64_t)c * 100 / t) : 0;
+    if (p != gOtaPct && p % 10 == 0) { gOtaPct = p; renderUI(); }   // repaint per 10%
+    else gOtaPct = p;
+  });
+  ArduinoOTA.onEnd([]() { gOtaPct = 100; renderUI(); });
+  ArduinoOTA.onError([](ota_error_t) { gOtaPct = -1; snprintf(gNetMsg, sizeof(gNetMsg), "OTA failed"); renderUI(); });
+  ArduinoOTA.begin();
+  gOtaArmed = true;
+  snprintf(gNetMsg, sizeof(gNetMsg), "%s : %s", OTA_HOST, WiFi.localIP().toString().c_str());
+}
+static void keyClock(int idx, bool) {
+  if      (idx == B_HOME)  openMenu(MENU_TOOLS);
+  else if (idx == B_LEFT)  { sH24 = !sH24; settingsSave(); renderUI(); }
+  else if (idx == B_UP || idx == B_RIGHT) {          // sync: radio up, sync, radio down
+    snprintf(gNetMsg, sizeof(gNetMsg), "Connecting...");
+    renderUI();                                     // paint BEFORE associating, never during
+    if (radioBegin()) { ntpSync(); radioEnd(); }
+    renderUI();
+  }
+}
+static void keySetup(int idx, bool) {
+  if (idx == B_HOME) { portalEnd(); openMenu(MENU_TOOLS); return; }
+  if (!gPortalUp && idx == B_RIGHT) {
+    renderUI();                                     // paint before the radio comes up
+    portalBegin();
+    renderUI();
+  }
+}
+static void keyNet(int idx, bool) {
+  if (gOtaPct >= 0) return;                         // ignore keys mid-update
+  if (idx == B_HOME) { if (gRadioUp) radioEnd(); openMenu(MENU_TOOLS); return; }
+  if (!radioConfigured()) {                         // only useful action here
+    if (idx == B_DOWN) gotoState(ST_SETUP);
+    return;
+  }
+  if (idx == B_DOWN && !gRadioUp) { gotoState(ST_SETUP); return; }   // re-run setup
+  if (idx == B_RIGHT) {
+    if (gRadioUp) { radioEnd(); renderUI(); }
+    else { snprintf(gNetMsg, sizeof(gNetMsg), "Connecting..."); renderUI();
+           radioBegin(); renderUI(); }
+  } else if (idx == B_UP)   { if (gRadioUp) { ntpSync(); renderUI(); } }
+  else if   (idx == B_LEFT) { if (gRadioUp) { otaArm();  renderUI(); } }  // CLI/espota path
+}
+
+// ---- pipeline ---------------------------------------------------------------
+// Does the screen we're on actually display anything a sync would change?
+static bool syncScreenVisible() {
+  return gState == ST_PIPELINE || gState == ST_TASK ||
+         (gState == ST_PAGES && gPage == 3);
+}
+
+// interactive=true when a button asked for this, so the user gets a "Syncing..."
+// acknowledgement. The auto-sync paths pass false: a boot-time sync would
+// otherwise spend 1.7 s and a refresh cycle repainting the ID card with an
+// invisible status message, on a rail that browns out on refreshes.
+//
+// Paint first, associate second — same discipline as keyClock. Never refresh the
+// panel while the radio is coming up; they share that rail.
+static void doSyncUi(bool interactive = true) {
+  if (gSyncBusy) return;
+  gSyncBusy = true;
+
+  // An interactive sync takes over the screen; an automatic one (boot, charger)
+  // must not, because it can fire while the badge sits face-up on a desk showing
+  // the ID card, and hijacking that to report background work nobody asked for
+  // would be worse than staying silent.
+  const State prevState = gState;
+  const bool  takeOver  = interactive;
+  if (takeOver) {
+    gSyncStepN = 0; gSyncFailed = false;
+    gSyncStepLbl[0] = gSyncStepDet[0] = 0;
+    // Seeded with exactly what badgeSync's first syncStep will set, so the one
+    // full refresh below already shows the real first step. badgeSync's call
+    // then dedups to a no-op instead of costing a second frame.
+    syncStep(1, "Joining Wi-Fi", gWifiSsid);
+    gState = ST_SYNC;
+    renderUI();                    // one full refresh to establish a clean base
+  }
+
+  // Snapshot what's on the card, so an identity change can force a repaint even
+  // from a screen that doesn't show sync status.
+  char wasName[sizeof(gCardName)], wasTitle[sizeof(gCardTitle)], wasId[sizeof(gCardId)];
+  strlcpy(wasName,  gCardName,  sizeof(wasName));
+  strlcpy(wasTitle, gCardTitle, sizeof(wasTitle));
+  strlcpy(wasId,    gCardId,    sizeof(wasId));
+
+  gLastSync = badgeSync();
+  syncMsgFor(gLastSync);
+  if (gLastSync == SY_OK) syncBackoffClear(); else syncBackoff();
+  gSyncBusy = false;
+  gLastActivity = millis();     // a 10 s sync must not count as idle time
+
+  bool identityChanged = strcmp(wasName, gCardName) || strcmp(wasTitle, gCardTitle) ||
+                         strcmp(wasId, gCardId);
+
+  if (takeOver) {
+    // Final frame: say what happened, hold it long enough to read, then hand the
+    // screen back. gSyncMsg already carries the outcome in the same words the
+    // Pipeline header uses, so the two never disagree.
+    gSyncFailed = (gLastSync != SY_OK);
+    if (gLastSync == SY_OK) {
+      char det[44];
+      snprintf(det, sizeof(det), "%u of %u tasks", (unsigned)gPipe.n, (unsigned)gPipe.total);
+      syncStep(SYNC_STEPS, "Synced", det);
+    } else {
+      syncStep(SYNC_STEPS, "Sync failed", gSyncMsg);
+    }
+    // A failure is worth reading twice; a success only needs acknowledging.
+    delay(gSyncFailed ? 2600 : 1200);
+    gState = prevState;
+    renderUI();
+    gLastActivity = millis();   // the hold above is not idle time either
+    return;
+  }
+
+  if (syncScreenVisible() || (identityChanged && gState == ST_PAGES && gPage == 0)) {
+    renderUI();
+  }
+}
+
+static void keyPipeline(int idx, bool longPress) {
+  if      (idx == B_HOME)  openMenu(MENU_ROOT);
+  // LEFT, not DOWN. On every other list in this firmware UP/DOWN scroll, and
+  // this is the one list that routinely runs past five rows — binding a
+  // 15-second radio session to DOWN would fire it every time someone tried to
+  // reach task 6. Long-press DOWN works too, for muscle memory.
+  else if (idx == B_LEFT)  doSyncUi();
+  else if (idx == B_DOWN && longPress) doSyncUi();
+  else if (idx == B_UP)    { if (gPipe.n) { listMove(gPipeView, -1); renderMenuMove(); } }
+  else if (idx == B_DOWN)  { if (gPipe.n) { listMove(gPipeView, +1); renderMenuMove(); } }
+  else if (idx == B_RIGHT) { if (gPipe.n) { gPipeSel = gPipeView.sel; gotoState(ST_TASK); } }
+}
+
+static void keyTask(int idx, bool) {
+  if      (idx == B_HOME)  openMenu(MENU_ROOT);
+  else if (idx == B_LEFT || idx == B_RIGHT) gotoState(ST_PIPELINE);
+  // UP/DOWN page through tasks without going back to the list, which is the
+  // natural thing to do once you are reading them.
+  else if (idx == B_UP)   { if (gPipeSel > 0)           { gPipeSel--; gPipeView.sel = (int8_t)gPipeSel; renderUI(); } }
+  else if (idx == B_DOWN) { if (gPipeSel + 1 < gPipe.n) { gPipeSel++; gPipeView.sel = (int8_t)gPipeSel; renderUI(); } }
+}
+
+// ---- pairing ----------------------------------------------------------------
+static void flushButtons();   // fwd: defined near loop()
+
+// Blocking poll with an abort scan, modelled on simonPlayback()/lifeRun():
+// loop() is not running while this executes, so it has to read the buttons
+// itself. Repaints only on a phase change — repainting per poll would burn
+// 1.7 s of e-paper every few seconds for no new information.
+static bool pairAbortPressed() {
+  for (int i = 0; i < BUTTON_COUNT; ++i) {
+    if (digitalRead(BUTTON_PINS[i]) == LOW) return true;
+  }
+  return false;
+}
+
+static void pairStart() {
+  gPairPhase = PP_STARTING;
+  gPairMsg[0] = 0;
+  renderUI();
+
+  battRead();
+  if (!radioConfigured()) {
+    snprintf(gPairMsg, sizeof(gPairMsg), "No network saved");
+    gPairPhase = PP_FAIL; renderUI(); return;
+  }
+  if (!radioAllowed()) {
+    snprintf(gPairMsg, sizeof(gPairMsg), "Low battery - plug in");
+    gPairPhase = PP_FAIL; renderUI(); return;
+  }
+  if (!radioBegin(15000, /*withWeb=*/ false)) {
+    snprintf(gPairMsg, sizeof(gPairMsg), "Can't reach network");
+    gPairPhase = PP_FAIL; renderUI(); return;
+  }
+  if (!tlsClockOk()) {
+    radioEnd();
+    snprintf(gPairMsg, sizeof(gPairMsg), "Clock not set");
+    gPairPhase = PP_FAIL; renderUI(); return;
+  }
+
+  char serial[24]; badgeSerial(serial, sizeof(serial));
+  char body[160];
+  snprintf(body, sizeof(body), "v=1\nserial=%s\nmodel=onetap-badge-r1\nfw=%s\n",
+           serial, FW_VERSION);
+
+  LOGT("[pair]", "start: serial=%s origin=%s", serial, BADGE_API_ORIGIN);
+  int code = httpPostText("/api/badge/pair/start", body, gSyncBuf, sizeof(gSyncBuf));
+  if (code != 200) {
+    radioEnd();
+    // A negative code is transport, not the server. Reporting "Server error" for
+    // a TLS or DNS failure is worse than useless — it points at the one part of
+    // the system that never saw the request.
+    if (code == 429)     snprintf(gPairMsg, sizeof(gPairMsg), "Too many tries - wait");
+    else if (code < 0)   snprintf(gPairMsg, sizeof(gPairMsg), "Can't reach server (%d)", code);
+    // A 3xx is not the server failing, it is the wrong server answering — most
+    // often a protected preview deployment bouncing us to an SSO login.
+    else if (code >= 300 && code < 400)
+                         snprintf(gPairMsg, sizeof(gPairMsg), "Wrong host - redirected (%d)", code);
+    else                 snprintf(gPairMsg, sizeof(gPairMsg), "Server error %d", code);
+    LOGT("[pair]", "start FAILED: %s", gPairMsg);
+    gPairPhase = PP_FAIL; renderUI(); return;
+  }
+
+  gPairCode[0] = gPairUrl[0] = gPairDevCode[0] = 0;
+  char* save = nullptr;
+  for (char* line = strtok_r(gSyncBuf, "\n", &save); line; line = strtok_r(nullptr, "\n", &save)) {
+    if (line[1] != ' ') continue;
+    switch (line[0]) {
+      case 'C': strlcpy(gPairCode,    line + 2, sizeof(gPairCode));    break;
+      case 'D': strlcpy(gPairDevCode, line + 2, sizeof(gPairDevCode)); break;
+      case 'L': strlcpy(gPairUrl,     line + 2, sizeof(gPairUrl));     break;
+      case 'P': gPairInterval = (int)strtol(line + 2, nullptr, 10);    break;
+      default:  break;
+    }
+  }
+  if (!gPairCode[0] || !gPairDevCode[0]) {
+    radioEnd();
+    LOGT("[pair]", "start: 200 but no C/D lines - not our protocol. Is the origin");
+    LOGT("[pair]", "  serving an HTML error or a login redirect instead of text?");
+    snprintf(gPairMsg, sizeof(gPairMsg), "Bad response");
+    gPairPhase = PP_FAIL; renderUI(); return;
+  }
+  if (gPairInterval < 3) gPairInterval = 3;
+  LOGT("[pair]", "code=%s poll=%ds url=%s (%u chars)",
+       gPairCode, gPairInterval, gPairUrl, (unsigned)strlen(gPairUrl));
+  if (strlen(gPairUrl) > 78)
+    LOGT("[pair]", "  NOTE: >78 chars, so the QR drops to v5 @ scale 2 (0.39mm"
+                   " modules). Type the code instead of scanning.");
+
+  gPairPhase = PP_WAITING;
+  renderUI();                      // the radio stays up for the poll loop below
+}
+
+// Returns when the phase changes or the user aborts. The radio is already up.
+static void pairPollLoop() {
+  char body[96];
+  snprintf(body, sizeof(body), "v=1\ndevice_code=%s\n", gPairDevCode);
+  uint32_t deadline = millis() + 10UL * 60UL * 1000UL;   // matches the server TTL
+
+  while (gPairPhase == PP_WAITING && millis() < deadline) {
+    // Sleep in short slices so an abort press is noticed promptly rather than
+    // one poll interval later.
+    for (int i = 0; i < gPairInterval * 10; ++i) {
+      if (pairAbortPressed()) {
+        radioEnd(); flushButtons();
+        gPairPhase = PP_IDLE; gPairMsg[0] = 0;
+        return;
+      }
+      delay(100);
+    }
+    int code = httpPostText("/api/badge/pair/poll", body, gSyncBuf, sizeof(gSyncBuf));
+    if (code == 410) {                       // expired / unknown / already spent
+      radioEnd();
+      LOGT("[pair]", "poll: 410 - code expired or already spent");
+      snprintf(gPairMsg, sizeof(gPairMsg), "Code expired - try again");
+      gPairPhase = PP_FAIL;
+      return;
+    }
+    if (code != 200) {                       // transient: keep waiting
+      LOGT("[pair]", "poll: code=%d, ignoring and retrying in %ds", code, gPairInterval);
+      continue;
+    }
+    if (strstr(gSyncBuf, "\nA ")) {
+      const char* a = strstr(gSyncBuf, "\nA ") + 3;
+      const char* nl = strchr(a, '\n');
+      size_t len = nl ? (size_t)(nl - a) : strlen(a);
+      if (len >= sizeof(gPairWho)) len = sizeof(gPairWho) - 1;
+      memcpy(gPairWho, a, len); gPairWho[len] = 0;
+      LOGT("[pair]", "CLAIMED by \"%s\" - waiting for RIGHT on the badge", gPairWho);
+      gPairPhase = PP_CLAIMED;
+      return;                                // radio stays up for the confirm
+    }
+    LOGT("[pair]", "poll: still pending");
+  }
+  if (gPairPhase == PP_WAITING) {            // timed out
+    radioEnd();
+    LOGT("[pair]", "timed out after 10 min with no claim");
+    snprintf(gPairMsg, sizeof(gPairMsg), "Timed out - try again");
+    gPairPhase = PP_FAIL;
+  }
+}
+
+static void pairConfirm() {
+  // The radio may have been torn down under us. pairPollLoop can sit in
+  // PP_CLAIMED for a while waiting for someone to press RIGHT, and once we're
+  // back in loop() serviceRadio() enforces the 5-minute station cap — which is
+  // the correct behaviour for a forgotten radio and exactly wrong here.
+  if (!gRadioUp) {
+    LOGT("[pair]", "confirm: radio was dropped while waiting - reconnecting");
+    battRead();
+    if (!radioAllowed() || !radioBegin(15000, /*withWeb=*/ false)) {
+      snprintf(gPairMsg, sizeof(gPairMsg), "Lost connection - retry");
+      gPairPhase = PP_FAIL; renderUI(); return;
+    }
+  }
+  char body[96];
+  snprintf(body, sizeof(body), "v=1\ndevice_code=%s\n", gPairDevCode);
+  int code = httpPostText("/api/badge/pair/confirm", body, gSyncBuf, sizeof(gSyncBuf));
+  if (code != 200) {
+    radioEnd();
+    if (code < 0)         snprintf(gPairMsg, sizeof(gPairMsg), "Can't reach server (%d)", code);
+    else if (code == 410) snprintf(gPairMsg, sizeof(gPairMsg), "Code already used");
+    else                  snprintf(gPairMsg, sizeof(gPairMsg), "Pairing failed %d", code);
+    LOGT("[pair]", "confirm FAILED: %s", gPairMsg);
+    gPairPhase = PP_FAIL; renderUI(); return;
+  }
+  // Pull the token out before pipeParse touches the buffer.
+  char tok[64] = "";
+  const char* k = strstr(gSyncBuf, "\nK ");
+  if (k) {
+    k += 3;
+    const char* nl = strchr(k, '\n');
+    size_t len = nl ? (size_t)(nl - k) : strlen(k);
+    if (len >= sizeof(tok)) len = sizeof(tok) - 1;
+    memcpy(tok, k, len); tok[len] = 0;
+  }
+  if (!tok[0]) {
+    radioEnd();
+    snprintf(gPairMsg, sizeof(gPairMsg), "No token returned");
+    gPairPhase = PP_FAIL; renderUI(); return;
+  }
+  tokenSave(tok);
+  pipeParse(gSyncBuf, /*tasksExpected=*/ false);   // identity lines only
+  radioEnd();
+  gPairPhase = PP_DONE;
+  renderUI();
+
+  // Fetch the task list straight away, so the Pipeline page is populated the
+  // first time it is opened rather than empty until some later sync.
+  gLastSync = badgeSync();
+  syncMsgFor(gLastSync);
+  if (gLastSync == SY_OK) syncBackoffClear();
+}
+
+static void keyPair(int idx, bool) {
+  switch (gPairPhase) {
+    case PP_IDLE:
+    case PP_FAIL:
+      if (idx == B_RIGHT) { pairStart(); if (gPairPhase == PP_WAITING) { pairPollLoop(); renderUI(); } }
+      else if (idx == B_HOME) { gPairPhase = PP_IDLE; openMenu(MENU_TOOLS); }
+      break;
+    case PP_CLAIMED:
+      if (idx == B_RIGHT) pairConfirm();
+      else if (idx == B_HOME) { radioEnd(); gPairPhase = PP_IDLE; renderUI(); }
+      break;
+    case PP_DONE:
+      if (idx == B_HOME) { gPairPhase = PP_IDLE; gotoPage(0); }
+      break;
+    default:
+      if (idx == B_HOME) { if (gRadioUp) radioEnd(); gPairPhase = PP_IDLE; renderUI(); }
+      break;
+  }
+}
+
+static void keyFwUp(int idx, bool) {
+  switch (gFwPhase) {
+    case FW_IDLE:
+    case FW_UPTODATE:
+    case FW_FAIL:
+      if      (idx == B_RIGHT) { otaCheck(); renderUI(); gLastActivity = millis(); }
+      else if (idx == B_HOME)  { gFwPhase = FW_IDLE; openMenu(MENU_TOOLS); }
+      break;
+    case FW_AVAILABLE:
+      // otaInstall() does not return on success — it reboots. On failure it has
+      // already set FW_FAIL and a reason.
+      if      (idx == B_RIGHT) { otaInstall(); renderUI(); gLastActivity = millis(); }
+      else if (idx == B_HOME)  { gFwPhase = FW_IDLE; openMenu(MENU_TOOLS); }
+      break;
+    default:
+      // FW_CHECKING / FW_INSTALLING / FW_DONE all block the loop, so no key can
+      // reach here while they are on screen.
+      break;
+  }
+}
+
+static void keyStopwatch(int idx, bool) {
+  if      (idx == B_HOME)  { swRun = false; openMenu(MENU_TOOLS); }   // exit auto-stops
+  else if (idx == B_RIGHT) { swToggle();    renderGame(); }
+  else if (idx == B_LEFT)  { if (swRun) { swLap = swElapsed(); renderGame(); } }
+  else if (idx == B_DOWN)  { if (!swRun) { swReset(); renderGame(); } }
+}
+static void keyTimer(int idx, bool) {
+  if (idx == B_HOME) { tmRun = false; openMenu(MENU_TOOLS); return; }
+  if (tmFired) {                                   // acknowledge and re-arm
+    if (idx == B_RIGHT || idx == B_LEFT) { tmReset(); renderGame(); }
+    return;
+  }
+  if      (idx == B_RIGHT) { tmRun = !tmRun; tmLastTick = millis(); renderGame(); }
+  else if (idx == B_LEFT)  { tmReset(); renderGame(); }
+  else if (idx == B_UP)    { tmAdjust(tmRemainMs >= 60000 ? +60 : +10); renderGame(); }
+  else if (idx == B_DOWN)  { tmAdjust(tmRemainMs >  60000 ? -60 : -10); renderGame(); }
+}
+
+static const Screen SCREENS[] = {
+  /* ST_PAGES    */ { drawPages,    keyPages,    0 },
+  /* ST_MENU     */ { drawMenu,     keyMenu,     0 },
+  /* ST_SETTINGS */ { drawSettings, keySettings, 0 },
+  /* ST_QR       */ { drawQr,       keyQr,       0 },
+  /* ST_I2C      */ { drawI2c,      keyI2c,      0 },
+  /* ST_SYSINFO  */ { drawSysInfo,  keySysInfo,  0 },
+  /* ST_HWINFO   */ { drawHwInfo,   keyHwInfo,   0 },
+  /* ST_BATTADV  */ { drawBattAdv,  keyBattAdv,  0 },
+  /* ST_STOPWATCH*/ { drawStopwatch,keyStopwatch,SF_TICK_1S },
+  /* ST_TIMER    */ { drawTimer,    keyTimer,    SF_TICK_1S },
+  /* ST_CLOCK    */ { drawClock,    keyClock,    SF_TICK_1S },
+  /* ST_NET      */ { drawNet,      keyNet,      SF_NO_SLEEP },
+  /* ST_SETUP    */ { drawSetup,    keySetup,    SF_NO_SLEEP },
+  /* ST_PIPELINE */ { drawPipeline, keyPipeline, 0 },
+  /* ST_TASK     */ { drawTask,     keyTask,     0 },
+  // SF_NO_SLEEP only on the pairing screen: it waits on a phone, so no button is
+  // pressed for minutes at a time and gLastActivity never moves. The sync path
+  // is synchronous and already covered by sleepInhibited()'s radio check.
+  /* ST_PAIR     */ { drawPair,     keyPair,     SF_NO_SLEEP },
+  // No SF_NO_SLEEP: the sync it reports is synchronous, so the loop cannot reach
+  // the sleep check while this is on screen anyway.
+  /* ST_SYNC     */ { drawSync,     keySync,     0 },
+  // SF_NO_SLEEP because FW_AVAILABLE waits on a human decision — reading three
+  // release notes takes longer than the idle timeout, and parking to deep sleep
+  // mid-decision would drop the offer on the floor.
+  /* ST_FWUP     */ { drawFwUp,     keyFwUp,     SF_NO_SLEEP },
+  /* ST_TTT      */ { drawTTT,      keyTTT,      SF_GAME },
+  /* ST_DICE     */ { drawDice,     keyDice,     SF_GAME },
+  /* ST_HILO     */ { drawHiLo,     keyHiLo,     SF_GAME },
+  /* ST_2048     */ { draw2048,     key2048,     SF_GAME },
+  /* ST_SNAKE    */ { drawSnake,    keySnake,    SF_GAME },
+  /* ST_LIFE     */ { drawLife,     keyLife,     SF_GAME },
+  /* ST_SIMON    */ { drawSimon,    keySimon,    SF_GAME },
+};
+static_assert(sizeof(SCREENS) / sizeof(SCREENS[0]) == ST_COUNT, "SCREENS must cover every State");
+
+static void drawCurrent() { SCREENS[gState].draw(); }
+
+// Cleanup the long-press escape must do, since it skips the per-screen HOME
+// handlers that would normally do it. Leaving the radio on would quietly drain the
+// cell; leaving a timer "running" would be a lie, because once we're off its screen
+// nothing repaints it and light sleep would freeze the countdown entirely.
+static void leaveState() {
+  if (gPortalUp)     portalEnd();
+  else if (gRadioUp) radioEnd();
+  swRun = false;
+  tmRun = false;
+  gPairPhase = PP_IDLE;      // abandoning a half-finished pairing must not strand it
+  // Same reason: a long-press HOME out of the update screen must not leave a
+  // stale offer sitting there to be installed on the next visit, by which time
+  // the dashboard may have published something else.
+  gFwPhase = FW_IDLE;
+}
+static void onButton(int idx, bool longPress) {
+  uiBeep();
+  if (longPress && idx == B_HOME) { leaveState(); gotoPage(0); return; }   // global escape
+  SCREENS[gState].key(idx, longPress);
+}
+
+// ===========================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  Serial.println("\n[OneTap Labs Id] boot");
+  const char* rr[] = {"UNKNOWN","POWERON","EXT","SW","PANIC","INT_WDT","TASK_WDT","WDT","DEEPSLEEP","BROWNOUT","SDIO"};
+  int r = (int)esp_reset_reason();
+  gResetReason = (r >= 0 && r <= 10) ? rr[r] : "?";
+
+  setCpuFrequencyMhz(CPU_MHZ);          // reduce baseline current for rail headroom
+#if DISABLE_BROWNOUT
+  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);   // override BOD (test only)
+#endif
+  randomSeed(esp_random());
+
+  buzzerInit();
+  for (int i = 0; i < BUTTON_COUNT; ++i) pinMode(BUTTON_PINS[i], INPUT_PULLUP);
+#if CHARGE_STAT_PIN >= 0
+  pinMode(CHARGE_STAT_PIN, INPUT_PULLUP);   // MCP73831 STAT is open-drain
+#endif
+  analogReadResolution(12);
+  Wire.begin(QWIIC_SDA, QWIIC_SCL);
+
+  SPI.begin(EPD_SCLK, /*MISO=*/ -1, EPD_MOSI, EPD_CS);
+  display.init(115200, /*initial=*/ true, /*reset_ms=*/ 10, /*pulldown_rst=*/ false);
+  gPanelReady = true;
+  display.setTextWrap(false);
+
+  WiFi.mode(WIFI_OFF);   // radios off until a screen explicitly asks for them
+  settingsLoad();        // NVS -> sound / sleep / refresh / start page / timezone
+  wifiCredsLoad();       // NVS (set via the setup portal) else secrets.h fallback
+  timeRestore();         // last known epoch -> internal RTC, flagged APPROX
+  identityLoad();        // paired profile -> card name/title/ID, else the defaults
+  tokenLoad();           // pairing token, if this badge has been paired
+  pipeLoad();            // the offline task cache — deep-sleep wake is a cold boot
+  otaReportLoad();       // how the last update went; makes syncStale() fire below
+  qrRebuildContact();    // contact QR embeds the (now runtime) name
+
+  // Boot banner. Everything here has caused a confusing failure at least once:
+  // which origin the badge talks to, whether certificates are actually being
+  // checked, whether a token survived, and how good the clock is (TLS needs a
+  // plausible one). Printed before any network path can run.
+  {
+    char sn[24]; badgeSerial(sn, sizeof(sn));
+    LOGT("[boot]", "%s  serial=%s  reset=%s", FW_VERSION, sn, gResetReason);
+    LOGT("[boot]", "api=%s", BADGE_API_ORIGIN);
+#ifdef BADGE_TLS_INSECURE
+    LOGT("[boot]", "TLS: *** INSECURE - certificates NOT verified. Bring-up only. ***");
+#else
+    LOGT("[boot]", "TLS: pinned roots (ISRG X1 + X2)");
+#endif
+    LOGT("[boot]", "wifi=%s  paired=%s  clock=%s",
+         gWifiSsid[0] ? gWifiSsid : "<none>",
+         badgePaired() ? "yes" : "no",
+         gTimeQ == TQ_SYNCED ? "synced" : gTimeQ == TQ_STALE ? "stale (from NVS)" : "NOT SET");
+    LOGT("[boot]", "identity=\"%s\" / \"%s\" / %s   cache=%u/%u tasks",
+         gCardName, gCardTitle, gCardId, (unsigned)gPipe.n, (unsigned)gPipe.total);
+    LOGT("[boot]", "heap=%u  vbat pending first read", (unsigned)ESP.getFreeHeap());
+  }
+
+  // Menu row counts come from MENUS[] rather than being written out a second time.
+  for (int i = 0; i < MENU_COUNT; ++i) gMenuView[i].n = MENUS[i].n;
+  gState = ST_PAGES; gPage = constrain((int)sStartPage, 0, NUM_PAGES - 1);
+  battRead();            // so the card header shows a real % on first paint
+  renderUI();            // one clean full refresh at boot
+  gPctPainted = gPct; gChgPainted = gCharging;
+  gLastActivity = millis();
+
+  // Auto-sync on boot, on external power only.
+  //
+  // ⚠ gCharging CANNOT be used here, and this is not a style preference.
+  // battRead() infers charging from a RISING voltage and needs a prior sample to
+  // compare against (see the gVbatPrev guard); a cold boot has none — and every
+  // deep-sleep wake IS a cold boot. So gCharging is false at this point on every
+  // single boot, charging or not. Gate on the voltage a LiPo only reaches with a
+  // charger attached instead, plus the USB-host case.
+  const bool onPower = (gVbat >= 4.05f) || (bool)Serial;
+  if (badgePaired() && onPower && radioConfigured() && syncStale()) doSyncUi(false);
+
+  // Printed AFTER render so USB has re-enumerated and the monitor can see it:
+  Serial.printf("[OneTap Labs Id] ready  (prev reset = %s)\n", gResetReason);
+}
+
+// Light-sleep until any (active-LOW) button is pressed. Retains all RAM/state;
+// the e-paper holds its image with no power. Returns after a button pulls low.
+static void lightSleepUntilButton() {
+  if (gPanelReady) panelSleep();                 // don't leave the SSD1680 powered
+  for (int i = 0; i < BUTTON_COUNT; ++i)
+    gpio_wakeup_enable((gpio_num_t)BUTTON_PINS[i], GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_light_sleep_start();                        // <-- sleeps here (~sub-mA)
+  gLastActivity = millis();
+}
+
+// DEEP sleep: ~10 uA, but RAM does not survive — waking is a cold boot. Never
+// returns.
+//
+// The ordering here matters more than it looks:
+//  1. Park on the default page and FULL-refresh it. Deep sleep wipes state, so the
+//     badge always boots back to this page — rendering it now means the image the
+//     e-paper holds (for free, indefinitely) is exactly what comes back. It also
+//     leaves a clean, ghost-free ID card on a badge that is about to be worn.
+//  2. Hibernate the panel. This is the step that actually matters for battery: an
+//     un-hibernated SSD1680 plus its boost rails draw orders of magnitude more than
+//     the sleeping MCU and would make the whole exercise pointless.
+//  3. Silence the buzzer and drop the radio, so nothing is left driven.
+static void deepSleepNow() {
+  leaveState();                                   // radio off, stop stopwatch/timer
+  int target = constrain((int)sStartPage, 0, NUM_PAGES - 1);
+  battRead();
+  // Skip the repaint if the panel already holds exactly this image — the common
+  // "boot, don't touch it, sleep" path would otherwise redraw the same card twice.
+  bool parked = (gState == ST_PAGES && gPage == target &&
+                 gPct == gPctPainted && gCharging == gChgPainted);
+  gState = ST_PAGES;
+  gPage  = target;
+  if (!parked) {
+    renderUI();                                   // the image left on the panel
+    gPctPainted = gPct; gChgPainted = gCharging;
+  }
+
+  if (gPanelReady) { display.hibernate(); gPanelReady = false; }
+  ledcWrite(BUZZER_LEDC_CH, 0);
+  WiFi.mode(WIFI_OFF);
+
+  // Wake sources are sticky across sleeps — clear the light-sleep ones explicitly
+  // or a stale timer/GPIO source can wake the badge over and over.
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+
+  // EN is a hardware reset and always wakes the board. HOME is additionally
+  // usable because GPIO1 is RTC-capable (ext0 needs an RTC pad — 41/42/45 are not),
+  // and it costs no extra sleep current. Its pull-up must be held by the RTC
+  // domain, since the normal IO pull-ups are powered down in deep sleep.
+  if (sWakeSrc == 1) {
+    rtc_gpio_pullup_en((gpio_num_t)BTN_HOME);
+    rtc_gpio_pulldown_dis((gpio_num_t)BTN_HOME);
+    esp_sleep_enable_ext0_wakeup((gpio_num_t)BTN_HOME, 0);   // 0 = wake on LOW
+  }
+
+  Serial.printf("[Labs Id] deep sleep (wake: %s)\n", sWakeSrc == 1 ? "HOME or EN" : "EN");
+  Serial.flush();
+  esp_deep_sleep_start();                         // <-- does not return
+}
+
+// Fires on RELEASE, so hold duration can be measured for long-press. Handles one
+// button per pass; returns true if something was acted on.
+static const uint32_t LONGPRESS_MS = 600;
+static bool pollButtons() {
+  for (int i = 0; i < BUTTON_COUNT; ++i) {
+    if (digitalRead(BUTTON_PINS[i]) != LOW) continue;
+    uint32_t t0 = millis();
+    while (digitalRead(BUTTON_PINS[i]) == LOW) {
+      if (millis() - t0 > 5000) break;                // safety: never hang on a stuck button
+      delay(10);
+    }
+    bool longPress = (millis() - t0) >= LONGPRESS_MS;
+    delay(30);                                        // release debounce
+    gLastActivity = millis();
+    onButton(i, longPress);
+    gLastActivity = millis();                         // renders take seconds; re-stamp after
+    return true;
+  }
+  return false;
+}
+
+// Waits for all buttons to be released, then drains bounce. Needed after any
+// blocking animation (Simon playback, Life autoplay) that ran while the user was
+// still pressing keys.
+static void flushButtons() {
+  for (;;) {
+    bool any = false;
+    for (int i = 0; i < BUTTON_COUNT; ++i) if (digitalRead(BUTTON_PINS[i]) == LOW) any = true;
+    if (!any) break;
+    delay(10);
+  }
+  delay(50);
+}
+
+// Sleep must be blocked by LIVE state, not just by which screen is open: a running
+// stopwatch or timer would otherwise freeze mid-count (millis() keeps advancing
+// through light sleep, but nothing repaints, so the reading goes stale and the
+// alarm never fires).
+static bool sleepInhibited() {
+  if (SCREENS[gState].flags & SF_NO_SLEEP)     return true;
+  // Belt-and-braces on the radio: gLastActivity only moves on a BUTTON press, but
+  // during Wi-Fi setup all the interaction is happening on the user's phone, so the
+  // badge looks idle and would otherwise deep-sleep 30 s in — killing the hotspot
+  // mid-setup. The SF_NO_SLEEP flag on ST_SETUP/ST_NET already covers this; these
+  // two lines make it true of any state that leaves a radio running.
+  if (gPortalUp || gRadioUp)                   return true;
+  if (gOtaPct >= 0)                            return true;   // never sleep mid-update
+  if (gState == ST_STOPWATCH && swRun)         return true;
+  if (gState == ST_TIMER     && tmRun)         return true;
+  return false;
+}
+
+// Once-a-second repaint for the screens that show live time, plus the timer's own
+// countdown and alarm. Uses renderGame (partial) so a tick costs ~0.5 s and no
+// flash; the FULL_EVERY de-ghost still fires periodically.
+// Keeps a WiFi session honest: hands cycles to OTA while armed, and enforces the
+// hard session cap so a forgotten radio can't flatten the cell.
+static void serviceRadio() {
+  if (!gRadioUp) return;
+  if (gDns) gDns->processNextRequest();              // captive-portal DNS hijack
+  if (gWeb) gWeb->handleClient();                    // portal pages + /update uploads
+  if (gOtaArmed) ArduinoOTA.handle();
+  if (gOtaPct >= 0) return;                          // never cut an update off mid-flight
+
+  // Mirror a save made from the phone onto the badge, so the user gets confirmation
+  // on the device rather than only in the browser.
+  static bool msgShown = false;
+  if (gPortalUp && gPortalMsg[0] && !msgShown) { msgShown = true; if (gState == ST_SETUP) renderUI(); }
+  if (!gPortalUp) msgShown = false;
+
+  if (gPortalUp) {
+    // Idle-based, so a slow first-time setup is never cut off mid-password — plus an
+    // absolute ceiling, because a phone left joined to the hotspot keeps sending
+    // captive-detect probes and would otherwise hold the AP (and the battery) open.
+    bool idle = (millis() - gRadioSince  > PORTAL_IDLE_MS);
+    bool over = (millis() - gPortalStart > PORTAL_MAX_MS);
+    if (idle || over) { portalEnd(); if (gState == ST_SETUP) renderUI(); }
+  } else if (millis() - gRadioSince > RADIO_MAX_MS) {  // station-mode session cap
+    radioEnd();
+    if (gState == ST_NET) renderUI();
+  }
+}
+
+static void serviceTicks() {
+  if (!(SCREENS[gState].flags & SF_TICK_1S)) return;
+  static uint32_t last = 0;
+  if (gState == ST_CLOCK) {                          // repaint only on a minute boundary
+    if (gTimeQ == TQ_NONE) return;
+    static int lastMin = -1;
+    struct tm t; localNow(t);
+    if (t.tm_min != lastMin) { lastMin = t.tm_min; renderGame(); }
+    return;
+  }
+  if (gState == ST_TIMER && tmRun) {                 // advance the countdown
+    uint32_t now = millis();
+    if (tmLastTick == 0) tmLastTick = now;
+    tmRemainMs -= (int32_t)(now - tmLastTick);
+    tmLastTick = now;
+    if (tmRemainMs <= 0) {                           // fire
+      tmRemainMs = 0; tmRun = false; tmFired = true;
+      renderGame();                                  // paint BEFORE the tone: they share a
+      alarmTone();                                   // marginal rail, never overlap them
+      last = millis();
+      return;
+    }
+  }
+  if (gState == ST_STOPWATCH && swRun && swElapsed() >= SW_MAX_MS) {
+    swRun = false; swAccum = SW_MAX_MS;               // hard cap: protect the 50 mAh cell
+    renderGame(); alarmTone(2); last = millis(); return;
+  }
+  bool live = (gState == ST_STOPWATCH && swRun) || (gState == ST_TIMER && tmRun);
+  if (live && millis() - last >= 1000) { last = millis(); renderGame(); }
+}
+
+void loop() {
+  static uint32_t hb = 0;
+  if (millis() - hb >= 1000) {          // heartbeat: proves reboot vs USB flap
+    hb = millis();
+    Serial.printf("uptime=%lus  state=%d  prevReset=%s\n",
+                  (unsigned long)(millis() / 1000), (int)gState, gResetReason);
+  }
+  bool acted = pollButtons();
+  serviceRadio();
+  serviceTicks();
+
+  // Sample the cell every 30 s regardless of screen. This keeps gPct current and
+  // feeds the sparkline history; it does NOT repaint (an ADC read is ~free, a
+  // refresh is not).
+  static uint32_t sampleTick = 0;
+  if (millis() - sampleTick >= 30000) { sampleTick = millis(); battRead(); }
+
+  // Periodic auto-sync while on a charger. The setup() trigger alone is not
+  // enough: a USB-tethered badge never deep-sleeps and therefore never re-boots,
+  // so it would sit there going stale indefinitely. Here gCharging IS
+  // trustworthy, because the 30 s sampling above has been running long enough to
+  // have a previous reading to compare against.
+  static uint32_t syncTick = 0;
+  if (badgePaired() && !gRadioUp && !gSyncBusy && millis() - syncTick >= 600000) {
+    syncTick = millis();
+    if (gCharging && radioConfigured() && syncStale()) doSyncUi(false);
+  }
+
+  // Repaint the ID card at most every 2 min, and only if what's actually painted
+  // has drifted — tracked separately from gPct now that sampling is continuous.
+  static uint32_t cardTick = 0;
+  if (gState == ST_PAGES && gPage == 0 && millis() - cardTick >= 120000) {
+    cardTick = millis();
+    if (gPct != gPctPainted || gCharging != gChgPainted) {
+      gPctPainted = gPct; gChgPainted = gCharging;
+      renderUI();
+    }
+  }
+  // Per Good Display: don't leave the panel out of sleep mode indefinitely. Once
+  // nothing has been rendered for a while there's no partial-refresh base worth
+  // preserving, so hibernate the controller properly (next render goes full).
+  if (gPanelReady && millis() - gLastRender > PANEL_HIBERNATE_MS) panelSleep();
+
+  // Sleep only when idle, the screen allows it, and no USB serial host is attached
+  // (the guard keeps the dev monitor alive while tethered).
+  if (!acted && gSleepMode != SLP_OFF && !sleepInhibited() && !(bool)Serial &&
+      (millis() - gLastActivity > gSleepAfterMs)) {
+    if (gSleepMode == SLP_DEEP) deepSleepNow();   // never returns
+    else                        lightSleepUntilButton();
+  }
+  delay(5);
+}
