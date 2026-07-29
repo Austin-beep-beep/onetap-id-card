@@ -36,6 +36,31 @@ updating and it will fail loudly rather than test nothing.
 - `fitEllipsis` never exceeding the label width budget, which is what stops a
   long task title from running underneath the right-aligned due-date column.
 
+- **Project progress (`P` lines)** — parsing, `done > total` clamping, a zero
+  total (which would divide by zero when drawing the bar), nameless rows, and
+  over-sending past `PROJ_MAX`.
+- **Interop with the real server.** One fixture is the literal byte output of
+  the dashboard's `encodeSync()`, captured with node. The two ends of this
+  protocol live in different repos and different languages; that fixture is the
+  only thing that fails when they drift apart.
+
+## measure.py — text that runs off the panel
+
+```bash
+python3 test/host/measure.py
+```
+
+Separate tool, different failure mode. Nothing on this device clips: Adafruit
+GFX with `setTextWrap(false)` draws straight past the right edge and the rest of
+the glyphs are simply lost. `measure.py` parses the real `GFXglyph` advance
+widths out of `include/fonts/` and checks every literal `textAt()` string in
+`main.cpp` against the 250 px panel, exiting non-zero on any that would overflow.
+
+It found 12 on its first run, including `"RIGHT = check again  HOME = back"` at
+295 px — the gaps in those prompts had been tuned by counting spaces. Runtime
+strings (profile names, project titles, server messages) can't be checked
+statically and go through `textAtFit()` instead.
+
 UBSan, not ASan: AddressSanitizer's runtime hangs during shadow-memory init on
 current macOS (`InitializeShadowMemory` → `dyld_shared_cache_iterate`), which is
 an ASan/OS problem and nothing to do with this code.

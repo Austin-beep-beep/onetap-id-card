@@ -31,7 +31,7 @@ parsefn   = grab("static bool pipeParse(const char* body, bool tasksExpected) {"
 duefn     = grab("static const char* dueLabel(uint16_t due, char* b, size_t n) {",
                  "// drawListCb does NOT clip")
 ellipsis  = grab("static const char* fitEllipsis(const char* s, const GFXfont* f, int maxW,",
-                 "// Returns the FULL label.")
+                 "// Age of the cache, for the header hint.")
 
 harness = r'''
 // AUTO-GENERATED host harness. Bodies below are extracted verbatim from
@@ -81,7 +81,9 @@ struct ListView { int8_t sel, top, n; };
 __STRUCTS__
 static PipeCache gPipe = {};
 static int gPipeSel = 0;
+static int gProjSel = 0;
 static ListView gPipeView = { 0, 0, 0 };
+static ListView gProjView = { 0, 0, 0 };
 
 static const uint32_t DAY_EPOCH = 1577836800UL;
 static uint16_t todayDay() {
@@ -199,11 +201,68 @@ int main() {
   ck(strcmp(gIdentitySeen[0], "New Person") == 0, "identity applied");
   ck(gPipeSaveCalls == 0, "task cache NOT written");
 
+  printf("\n== 7a. interop: bytes captured from the real encodeSync() ==\n");
+  // Not hand-written. This is the literal output of the dashboard's
+  // lib/badge/wire.ts encodeSync(), captured with node. The two sides of this
+  // protocol live in different repositories and different languages, so the
+  // only thing that can catch them drifting apart is a byte-for-byte fixture.
+  // If encodeSync changes shape, this fails — which is the intended alarm.
+  reset();
+  ck(pipeParse("V1\nS 1753632000\nU Austin Lawrence\nR Founder & CEO\n"
+               "I ID-0001\nN 27 1\n"
+               "P 3|10|Onetap Web\nP 0|4|Labs Id - badge\n"
+               "T 1a2b3c4d|2039|1|2|Onetap Web|Ship the badge sync endpoint\n.\n", true),
+     "real server body parses");
+  ck(gPipe.total == 27 && gPipe.n == 1, "counts match the N line");
+  ck(gPipe.np == 2, "both projects landed");
+  ck(gPipe.p[0].done == 3 && gPipe.p[0].total == 10, "progress survives the round trip");
+  ck(strcmp(gIdentitySeen[0], "Austin Lawrence") == 0, "identity survives the round trip");
+  ck(strcmp(gPipe.t[0].project, "Onetap Web") == 0,
+     "task project matches a project name, so the drill-down filter finds it");
+
   printf("\n== 7. forward compatibility ==\n");
   reset();
   ck(pipeParse("V1\nS 1785000000\nQ future field\nN 1 1\n"
                "T aabbccdd|2400|1|2|P|T\nZ another\n.\n", true),
      "unknown tags ignored, not fatal");
+
+  printf("\n== 7b. project progress (P lines) ==\n");
+  reset();
+  ck(pipeParse("V1\nS 1785000000\n"
+               "P 3|10|Onetap Web\n"
+               "P 0|4|Labs Id\n"
+               "N 2 1\nT aabbccdd|2400|1|2|Onetap Web|Ship it\n.\n", true),
+     "P lines accepted");
+  ck(gPipe.np == 2, "two projects stored");
+  ck(strcmp(gPipe.p[0].name, "Onetap Web") == 0 && gPipe.p[0].done == 3 &&
+     gPipe.p[0].total == 10, "first project parsed");
+  ck(gPipe.p[1].done == 0 && gPipe.p[1].total == 4, "second project parsed");
+
+  // Each of these would divide by zero, draw past the end of the progress
+  // track, or index a nameless row on the device.
+  reset();
+  ck(pipeParse("V1\nP 9|5|Over\nP 1|0|ZeroTotal\nP 2|3\nP 1|2|\nP 1|2|Good\n"
+               "N 0 0\n.\n", true), "malformed P lines survive the parse");
+  ck(gPipe.np == 2, "only the sane rows are kept");
+  ck(gPipe.p[0].done == 5 && gPipe.p[0].total == 5, "done clamped to total");
+  ck(strcmp(gPipe.p[1].name, "Good") == 0, "the row after the bad ones still lands");
+
+  reset();
+  {
+    std::string b = "V1\n";
+    for (int i = 0; i < 20; ++i) b += "P 1|2|Proj\n";   // PROJ_MAX is 8
+    b += "N 0 0\n.\n";
+    ck(pipeParse(b.c_str(), true), "over-sent project list accepted");
+    ck(gPipe.np == PROJ_MAX, "project array capped at PROJ_MAX, not overrun");
+  }
+
+  reset();
+  {
+    std::string longProj(90, 'Y');
+    std::string b = "V1\nP 1|2|" + longProj + "\nN 0 0\n.\n";
+    ck(pipeParse(b.c_str(), true), "oversized project name accepted");
+    ck(strlen(gPipe.p[0].name) == 24, "project name clamped to 24");
+  }
 
   printf("\n== 8. field truncation into fixed buffers ==\n");
   reset();

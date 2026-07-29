@@ -174,7 +174,7 @@ static const char* gResetReason = "?";
 // The image also has to *contain* FW_VERSION as a literal for
 // scripts/publish-firmware.mjs to check, which is what catches the classic
 // mistake of bumping the number and publishing yesterday's binary.
-#define FW_SEMVER  "1.4.0"
+#define FW_SEMVER  "1.5.0"
 #define FW_VERSION "Labs Id v" FW_SEMVER
 
 // Identity is RUNTIME now, not compile-time. Once the badge is paired it pulls
@@ -343,6 +343,46 @@ static uint16_t textW(const char* s, const GFXfont* f) {
   display.setFont(f); int16_t x1, y1; uint16_t w, h;
   display.getTextBounds(s, 0, 0, &x1, &y1, &w, &h); return w;
 }
+// The action prompt at the bottom of a decision screen.
+//
+// Two separate draws rather than one string, for two reasons that turned out to
+// be the same reason. Physically HOME is the left button and RIGHT is the right
+// one, but every prompt was written "RIGHT = yes     HOME = no" — so the labels
+// sat under the wrong buttons and read as a mirror image of the hardware. And
+// because the gap between them was hand-counted spaces, the longer ones ran off
+// the 250 px panel: "RIGHT = check again  HOME = back" measured 295 px and the
+// tail was simply lost. Anchoring each label to its own edge fixes the order and
+// makes overflow arithmetically impossible.
+//
+// Either label may be null for a one-button screen.
+static void drawPrompt(const char* homeLabel, const char* rightLabel, int16_t y = 112) {
+  if (homeLabel)  textAt(homeLabel, F_BOLD8, 8, y, GxEPD_BLACK);
+  if (rightLabel) {
+    int w = (int)textW(rightLabel, F_BOLD8);
+    textAt(rightLabel, F_BOLD8, (int16_t)(display.width() - 8 - w), y, GxEPD_BLACK);
+  }
+}
+
+// Defined much further down, next to the pipeline drawing. Parameters are
+// deliberately left unnamed so this declaration does not match the marker
+// test/host/mkharness.py greps for — grab() takes the first match, and matching
+// here would have it lift a prototype and silently test nothing.
+static const char* fitEllipsis(const char*, const GFXfont*, int, char*, size_t);
+
+// textAt for a string whose length you do not control.
+//
+// Nothing on this device clips. Adafruit_GFX with setTextWrap(false) draws
+// straight past the right edge of the panel and the rest of the glyphs are
+// simply lost — which is what "the text is cut half way" actually is. Literal
+// strings are checked at build time by test/host/measure.py, but a profile name,
+// a project title or a server message arrives at runtime and can be anything, so
+// those go through here and get an ellipsis instead of an amputation.
+static void textAtFit(const char* s, const GFXfont* f, int16_t x, int16_t y,
+                      int maxW, uint16_t color = GxEPD_BLACK) {
+  char b[72];
+  textAt(fitEllipsis(s, f, maxW, b, sizeof(b)), f, x, y, color);
+}
+
 // pick the largest name font that fits maxW
 static const GFXfont* fitName(const char* s, int maxW) {
   const GFXfont* fonts[] = { F_NAME12, F_NAME11, F_NAME10, F_BOLD8 };
@@ -356,10 +396,15 @@ static const GFXfont* fitName(const char* s, int maxW) {
 enum State { ST_PAGES, ST_MENU, ST_SETTINGS, ST_QR, ST_I2C, ST_SYSINFO,
              ST_HWINFO, ST_BATTADV,
              ST_STOPWATCH, ST_TIMER, ST_CLOCK, ST_NET, ST_SETUP,
+             // The badge front and the auth mark used to be pages 1 and 2 of
+             // the home rotation. Home is one page now — the ID card — so they
+             // live in Tools, where you go when you actually want them.
+             ST_BANNER, ST_AUTH,
              // Pipeline block sits before the games so the game states stay
              // contiguous — SF_GAME is set per row, but keeping them together
-             // makes the SCREENS[] table readable.
-             ST_PIPELINE, ST_TASK, ST_PAIR, ST_SYNC, ST_FWUP,
+             // makes the SCREENS[] table readable. The three are one drill-down:
+             // projects -> that project's tasks -> one task.
+             ST_PIPELINE, ST_PROJECT, ST_TASK, ST_PAIR, ST_SYNC, ST_FWUP,
              ST_TTT, ST_DICE, ST_HILO, ST_2048, ST_SNAKE, ST_LIFE, ST_SIMON, ST_COUNT };
 static State gState = ST_PAGES;
 
@@ -375,19 +420,28 @@ struct Screen {
 // SCREENS[] is defined below the draw/key functions it points at; drawCurrent()
 // and the sleep check are defined after it.
 
-static int  gPage = 0;              // 0 card, 1 banner, 2 auth, 3 pipeline summary
-static const int NUM_PAGES = 4;
+// Home is ONE page: the ID card. It used to be a four-page rotation driven by
+// LEFT/RIGHT, but LEFT now opens the pipeline and RIGHT is deliberately inert on
+// the home screen — which left no way to reach pages 2-4 and, worse, made "home"
+// an ambiguous place. Banner and Auth moved to Tools; the pipeline summary page
+// is gone entirely, superseded by the pipeline screen LEFT opens.
+static int  gPage = 0;
+static const int NUM_PAGES = 1;
 
 // ---- reusable scrolling list (menus, settings, I2C scan results) ------------
 struct ListView { int8_t sel, top, n; };
 static const int LIST_ROWS = 5;     // rows that fit under the 22 px header
 
-static void listMove(ListView& v, int delta) {
+// `rows` is how many are actually visible. It defaults to LIST_ROWS because
+// every list that predates the project screen shows five — but the project list
+// shows four taller rows (name plus a progress bar), and a scroll window sized
+// for five would leave the selection off the bottom of the screen.
+static void listMove(ListView& v, int delta, int rows = LIST_ROWS) {
   if (v.n <= 0) return;
   v.sel = (int8_t)(((v.sel + delta) % v.n + v.n) % v.n);        // wraps both ways
   if (v.sel < v.top)                v.top = v.sel;              // scrolled off the top
-  if (v.sel >= v.top + LIST_ROWS)   v.top = (int8_t)(v.sel - LIST_ROWS + 1);
-  int8_t maxTop = (int8_t)(v.n > LIST_ROWS ? v.n - LIST_ROWS : 0);
+  if (v.sel >= v.top + rows)        v.top = (int8_t)(v.sel - rows + 1);
+  int8_t maxTop = (int8_t)(v.n > rows ? v.n - rows : 0);
   if (v.top > maxTop) v.top = maxTop;
   if (v.top < 0)      v.top = 0;
 }
@@ -400,7 +454,11 @@ static const char* const ITEMS_ROOT[]  = { "Pipeline", "Games", "Tools", "Settin
                                            "Back to Card" };
 static const char* const ITEMS_GAMES[] = { "2048", "Snake", "Tic-Tac-Toe", "Game of Life",
                                            "Simon", "Dice Roll", "Higher / Lower", "< Back" };
-static const char* const ITEMS_TOOLS[] = { "QR Code", "Clock", "Stopwatch", "Timer",
+// The launcher used to switch on bare row numbers, so inserting an item here
+// silently re-pointed every row below it. TL_* below is the single source of
+// order: add a name to both lists and nothing else has to be renumbered.
+static const char* const ITEMS_TOOLS[] = { "Badge Front", "Auth Mark",
+                                           "QR Code", "Clock", "Stopwatch", "Timer",
                                            "Qwiic Scan", "Wi-Fi Setup", "WiFi / OTA",
                                            "System Info", "CPU & Memory", "Battery Detail",
                                            // The two dashboard-facing items sit
@@ -414,6 +472,17 @@ static const char* const ITEMS_TOOLS[] = { "QR Code", "Clock", "Stopwatch", "Tim
 // in gMenuView below, and in the launchSelected switch — and adding one item
 // meant remembering all three. NELEM removes two of the three.
 #define NELEM(a) ((int8_t)(sizeof(a) / sizeof((a)[0])))
+
+// Row indices for ITEMS_TOOLS, in the same order. The static_assert is the point:
+// add an item to one list and forget the other, and the build stops here rather
+// than opening the wrong screen on the hardware.
+enum ToolRow : int {
+  TL_BANNER, TL_AUTH, TL_QR, TL_CLOCK, TL_STOPWATCH, TL_TIMER, TL_I2C,
+  TL_SETUP, TL_NET, TL_SYSINFO, TL_HWINFO, TL_BATTADV, TL_PAIR, TL_FWUP,
+  TL_BACK, TL_COUNT
+};
+static_assert(TL_COUNT == NELEM(ITEMS_TOOLS), "ToolRow must match ITEMS_TOOLS");
+
 static const MenuDef MENUS[MENU_COUNT] = {
   { "MENU",  ITEMS_ROOT,  NELEM(ITEMS_ROOT)  },
   { "GAMES", ITEMS_GAMES, NELEM(ITEMS_GAMES) },   // submenus exceed LIST_ROWS, so they scroll
@@ -931,26 +1000,45 @@ struct PipeTask {
   uint8_t  status;       // 0 todo · 1 in_progress · 2 in_review · 3 done
   uint8_t  prio;         // 0 low · 1 medium · 2 high
 };
+// Must equal MAX_PROJECTS in the dashboard's lib/badge/wire.ts.
+static const int PROJ_MAX = 8;
+
+// A project and how much of YOUR work in it is done. This is what the pipeline
+// screen leads with: at arm's length a progress bar per project carries further
+// than the first five of twenty-seven task titles.
+struct PipeProject {
+  char     name[25];     // MAX_PROJECT 24 + NUL
+  uint16_t done;
+  uint16_t total;        // always >= done; the server clamps, and so do we
+};
 struct PipeCache {
   uint16_t magic;        // 0x0BAD — distinguishes "never written" from "zeroed"
   uint8_t  version;      // bump to invalidate the whole cache on a layout change
   uint8_t  n;            // tasks actually stored
   uint16_t total;        // tasks the server says exist (may exceed n)
   uint32_t syncedAt;     // UTC epoch of the sync that produced this
+  uint8_t  np;           // projects actually stored
   PipeTask t[PIPE_MAX];
+  PipeProject p[PROJ_MAX];
 };
 static const uint16_t PIPE_MAGIC   = 0x0BAD;
-static const uint8_t  PIPE_VERSION = 1;
-static_assert(sizeof(PipeCache) <= 1400, "pipe cache must sit comfortably in NVS");
+// v2 added the project array. The version check discards a v1 blob wholesale
+// rather than trying to read the old layout — a stale cache costs one sync, a
+// misread one would render garbage that looks like real data.
+static const uint8_t  PIPE_VERSION = 2;
+static_assert(sizeof(PipeCache) <= 1600, "pipe cache must sit comfortably in NVS");
 // ListView::n is int8_t; 12 is safe but the cap must be asserted, not assumed.
 static_assert(PIPE_MAX <= 127, "PIPE_MAX must fit ListView::n (int8_t)");
+static_assert(PROJ_MAX <= 127, "PROJ_MAX must fit ListView::n (int8_t)");
 
 static PipeCache gPipe = {};
 static char      gDevToken[64] = "";
 static int       gPipeSel = 0;
+static int       gProjSel = 0;      // index into gPipe.p — the drilled-into project
 // Declared here rather than beside the drawing code because the sync engine —
 // which sits above it in this file — resets the selection after a fetch.
-static ListView  gPipeView = { 0, 0, 0 };
+static ListView  gPipeView = { 0, 0, 0 };   // the project list
+static ListView  gProjView = { 0, 0, 0 };   // one project's tasks
 static char      gSyncMsg[40] = "";     // last sync outcome, shown on the screen
 
 // ---- identity ---------------------------------------------------------------
@@ -1023,7 +1111,8 @@ static void pipeLoad() {
     gPipe.magic = PIPE_MAGIC;
     gPipe.version = PIPE_VERSION;
   }
-  if (gPipe.n > PIPE_MAX) gPipe.n = PIPE_MAX;   // belt and braces before it indexes anything
+  if (gPipe.n  > PIPE_MAX) gPipe.n  = PIPE_MAX;  // belt and braces before it indexes anything
+  if (gPipe.np > PROJ_MAX) gPipe.np = PROJ_MAX;
   gPipeCrc = crc32((const uint8_t*)&gPipe, sizeof(gPipe));
 }
 static void pipeSave() {
@@ -1572,6 +1661,26 @@ static bool pipeParse(const char* body, bool tasksExpected) {
         sent  = sp ? (int)strtol(sp + 1, nullptr, 10) : 0;
         break;
       }
+      case 'P': {
+        if (next.np >= PROJ_MAX) break;                // server over-sent; cap, don't overrun
+        PipeProject& pr = next.p[next.np];
+        // Exactly three pipe-separated fields: done|total|name.
+        char* f[3] = {nullptr};
+        int nf = 0;
+        f[nf++] = v;
+        for (char* p = v; *p && nf < 3; ++p) if (*p == '|') { *p = 0; f[nf++] = p + 1; }
+        if (nf != 3) break;                            // malformed row: skip it, keep the rest
+        pr.done  = (uint16_t)strtoul(f[0], nullptr, 10);
+        pr.total = (uint16_t)strtoul(f[1], nullptr, 10);
+        // Both clamps matter downstream: the bar divides by total, and a done
+        // above total would draw past the end of the track.
+        if (pr.total == 0) break;                      // 0/0 has no progress to show
+        if (pr.done > pr.total) pr.done = pr.total;
+        strlcpy(pr.name, f[2], sizeof(pr.name));
+        if (!pr.name[0]) break;                        // nameless project is unusable
+        next.np++;
+        break;
+      }
       case 'T': {
         if (next.n >= PIPE_MAX) break;                 // server over-sent; cap, don't overrun
         PipeTask& t = next.t[next.n];
@@ -1605,7 +1714,9 @@ static bool pipeParse(const char* body, bool tasksExpected) {
   next.syncedAt = epoch ? epoch : (uint32_t)time(nullptr);
   gPipe = next;
   gPipeSel = 0;
+  gProjSel = 0;
   gPipeView.sel = gPipeView.top = 0;
+  gProjView.sel = gProjView.top = 0;
   pipeSave();
   return true;
 }
@@ -2273,7 +2384,6 @@ static const char* const REFRESH_OPT[]= { "Partial", "Full" };
 // both fast modes trade cold-temperature contrast for speed, so Normal is the
 // fallback if the panel ever looks washed out.
 static const char* const FULLSPD_OPT[]= { "Normal", "Fast", "Fastest" };
-static const char* const PAGE_OPT[]  = { "Card", "Banner", "Auth", "Pipeline" };
 static const char* const LIFEGEN_OPT[]= { "10", "20", "40", "80" };
 static const uint32_t    SLEEP_MS[]  = { 10000, 20000, 30000, 60000, 120000 };
 static const int         LIFEGEN_N[] = { 10, 20, 40, 80 };           // Life autoplay length
@@ -2284,7 +2394,6 @@ static int16_t sSleepMode = SLP_DEEP;
 static int16_t sWakeSrc   = 0;     // 0 = EN only, 1 = HOME or EN
 static int16_t sMenuFull = 1;      // 1 = full refresh on menu moves
 static int16_t sFullSpeed = 2;     // -> GxEPD2_213_OneTap::FullMode (default Fastest)
-static int16_t sStartPage = 0;
 static int16_t sLifeGens = 1;      // -> LIFEGEN_N
 
 static const SettingDef SETTINGS[] = {
@@ -2296,7 +2405,6 @@ static const SettingDef SETTINGS[] = {
   { "Wake by",      "wakesrc",  SK_ENUM,   0,   1,  1, WAKE_OPT,    &sWakeSrc   },
   { "Menu refresh", "menuref",  SK_ENUM,   0,   1,  1, REFRESH_OPT, &sMenuFull  },
   { "Full refresh", "fullspd",  SK_ENUM,   0,   2,  1, FULLSPD_OPT, &sFullSpeed },
-  { "Start page",   "startpg",  SK_ENUM,   0,   3,  1, PAGE_OPT,    &sStartPage },
   { "Life run",     "lifegen",  SK_ENUM,   0,   3,  1, LIFEGEN_OPT, &sLifeGens  },
   { "Clock 24h",    "h24",      SK_BOOL,   0,   1,  1, OFF_ON,      &sH24       },
   { "UTC offset",   "tzmin",    SK_INT, -720, 840, 15, nullptr,     &sTzMin     },  // 15-min steps
@@ -2385,11 +2493,14 @@ static void drawIdCard() {
   drawCenteredInBox(ini, F_BANNER, bx, by, bw, bh);
   // ---- identity block: fills the right column, full height ----
   int x0 = bx + bw + 12;                                   // 80
-  const GFXfont* nf = fitName(gCardName, W - x0 - 8);
-  textAt(gCardName, nf, x0, 52, GxEPD_BLACK);
-  textAt(gCardTitle, F_BODY, x0, 74, GxEPD_BLACK);
-  display.drawFastHLine(x0, 86, W - x0 - 8, GxEPD_BLACK);
-  textAt(gCardId, F_BODY, x0, 110, GxEPD_BLACK);
+  int idW = W - x0 - 8;                                    // 162 px of usable width
+  // All three come from the paired profile, so all three are arbitrary length.
+  // fitName drops to the smallest font it has and then gives up — a long enough
+  // name still ran off the right edge — so the ellipsis is the backstop.
+  textAtFit(gCardName,  fitName(gCardName, idW), x0, 52,  idW);
+  textAtFit(gCardTitle, F_BODY,                  x0, 74,  idW);
+  display.drawFastHLine(x0, 86, idW, GxEPD_BLACK);
+  textAtFit(gCardId,    F_BODY,                  x0, 110, idW);
 }
 static void drawBanner() {
   drawCentered("Onetap", F_BANNER, 58);
@@ -2411,13 +2522,6 @@ static const int LIST_LABEL_X = 20, LIST_GUTTER = 8;
 // Row text comes from callbacks so the same chrome serves plain menus, the
 // settings editor (which needs a right-aligned value column) and the I2C scan.
 typedef const char* (*RowFn)(int index, char* buf, size_t n);
-
-// Defined with the pipeline drawing below; drawListCb needs it to clip labels
-// against the measured value column. Parameters are deliberately left unnamed
-// so this declaration does not match the marker test/host/mkharness.py uses to
-// lift the real definition — grab() takes the first match, and matching here
-// would have it extract a prototype and silently test nothing.
-static const char* fitEllipsis(const char*, const GFXfont*, int, char*, size_t);
 
 static void drawListCb(const char* title, const ListView& v, const char* hint,
                        RowFn label, RowFn value) {
@@ -2769,27 +2873,27 @@ static void drawSetup() {
     display.fillRect(0, 0, W, 22, GxEPD_BLACK);
     textAt("WI-FI SETUP", F_HEAD, 8, 15, GxEPD_WHITE);
     if (gPortalMsg[0]) {                                // e.g. the low-battery refusal
-      textAt(gPortalMsg, F_BODY, 8, 46, GxEPD_BLACK);
-      textAt("RIGHT = retry    HOME = back", F_BOLD8, 8, 112, GxEPD_BLACK);
+      textAtFit(gPortalMsg, F_BODY, 8, 46, W - 16);
+      drawPrompt("HOME = back", "RIGHT = retry");
       return;
     }
-    textAt("Puts the badge in setup mode.", F_BODY, 8, 44, GxEPD_BLACK);
-    textAt("You'll scan a code with your", F_BOLD8, 8, 66, GxEPD_BLACK);
-    textAt("phone, then pick your network.", F_BOLD8, 8, 82, GxEPD_BLACK);
-    textAt("RIGHT = start    HOME = back", F_BOLD8, 8, 112, GxEPD_BLACK);
+    textAt("Puts the badge in setup", F_BODY, 8, 44, GxEPD_BLACK);
+    textAt("mode. Scan the code with", F_BOLD8, 8, 66, GxEPD_BLACK);
+    textAt("your phone, pick a network.", F_BOLD8, 8, 82, GxEPD_BLACK);
+    drawPrompt("HOME = back", "RIGHT = start");
     return;
   }
   int tx = drawQrAt(gJoinQr, 4);                        // scan-to-join-hotspot
   if (tx < 0) tx = 100;
   textAt("1. Scan this", F_BOLD8, tx, 24, GxEPD_BLACK);
-  textAt(gApSsid, F_NAME10, tx, 46, GxEPD_BLACK);
+  textAtFit(gApSsid, F_NAME10, tx, 46, W - 8 - tx);
   char l[32]; snprintf(l, sizeof(l), "key %s", gApPass);
   textAt(l, F_BOLD8, tx, 62, GxEPD_BLACK);
   textAt("2. Pick your", F_BOLD8, tx, 84, GxEPD_BLACK);
   textAt("   network", F_BOLD8, tx, 98, GxEPD_BLACK);
   // Confirmation comes from the phone, so mirror it here too — otherwise the user
   // has no way to tell the badge actually stored anything.
-  if (gPortalMsg[0]) textAt(gPortalMsg, F_BOLD8, tx, 118, GxEPD_BLACK);
+  if (gPortalMsg[0]) textAtFit(gPortalMsg, F_BOLD8, tx, 118, W - 8 - tx);
   else               textAt("HOME = cancel", F_BOLD8, tx, 118, GxEPD_BLACK);
 }
 
@@ -2936,7 +3040,7 @@ static void drawNet() {
   if (!radioConfigured()) {
     textAt("No network saved yet.", F_BODY, 8, 46, GxEPD_BLACK);
     textAt("DOWN = set up Wi-Fi", F_BOLD8, 8, 74, GxEPD_BLACK);
-    textAt("Takes about a minute, phone only.", F_BOLD8, 8, 92, GxEPD_BLACK);
+    textAt("A minute, on your phone.", F_BOLD8, 8, 92, GxEPD_BLACK);
     return;
   }
   char l[48];
@@ -3020,8 +3124,8 @@ static void drawI2c() {
   drawListCb("QWIIC SCAN", gI2cView, "RIGHT=rescan", i2cRowLabel, nullptr);
   if (gI2cN == 0) {
     textAt("No I2C devices found", F_BODY, 20, 56, GxEPD_BLACK);
-    textAt("Check IO8/IO9 + 3V3 on the", F_BOLD8, 20, 80, GxEPD_BLACK);
-    textAt("Qwiic connector.", F_BOLD8, 20, 96, GxEPD_BLACK);
+    textAt("Check IO8/IO9 + 3V3 on", F_BOLD8, 20, 80, GxEPD_BLACK);
+    textAt("the Qwiic connector.", F_BOLD8, 20, 96, GxEPD_BLACK);
   }
 }
 
@@ -3082,27 +3186,6 @@ static const char* fitEllipsis(const char* s, const GFXfont* f, int maxW,
   return b;
 }
 
-// Returns the FULL label. drawListCb clips it, because only drawListCb knows how
-// wide the due-date column turned out to be on this particular row — a fixed
-// budget here was guesswork, and it was wrong for every row whose date was
-// wider than "--".
-//
-// b/n are ignored: the composed string is longer than the scratch buffer
-// drawListCb hands out, so it lives in a static instead. Safe because drawing
-// is single-threaded, synchronous, and the caller uses the result immediately.
-static const char* pipeRowLabel(int i, char*, size_t) {
-  static char raw[88];
-  const PipeTask& t = gPipe.t[i];
-  // Project first: on a five-row screen, knowing which pipeline a thing belongs
-  // to is usually the difference between recognising it and not.
-  if (t.project[0]) snprintf(raw, sizeof(raw), "%s - %s", t.project, t.title);
-  else              snprintf(raw, sizeof(raw), "%s", t.title);
-  return raw;
-}
-static const char* pipeRowValue(int i, char* b, size_t n) {
-  return dueLabel(gPipe.t[i].due, b, n);
-}
-
 // Age of the cache, for the header hint. Blank when the clock can't tell us.
 static const char* syncAgeShort(char* b, size_t n) {
   if (!gPipe.syncedAt || gTimeQ == TQ_NONE) { b[0] = 0; return b; }
@@ -3115,38 +3198,176 @@ static const char* syncAgeShort(char* b, size_t n) {
   return b;
 }
 
-static void drawPipeline() {
-  // Unpaired and empty states are full-screen explainers rather than an empty
-  // list, because an empty list with no explanation reads as a bug.
+// The tasks belonging to the drilled-into project, as indices into gPipe.t.
+// Rebuilt on entry to ST_PROJECT rather than stored, because it is derived data
+// and a stale copy would point at the wrong rows after a sync.
+static uint8_t gProjTasks[PIPE_MAX];
+static int     gProjTaskN = 0;
+
+static void projTasksBuild() {
+  gProjTaskN = 0;
+  if (gProjSel < 0 || gProjSel >= (int)gPipe.np) return;
+  const char* want = gPipe.p[gProjSel].name;
+  for (int i = 0; i < (int)gPipe.n && gProjTaskN < PIPE_MAX; ++i) {
+    if (strncmp(gPipe.t[i].project, want, sizeof(gPipe.t[i].project)) == 0)
+      gProjTasks[gProjTaskN++] = (uint8_t)i;
+  }
+  gProjView.n = (int8_t)gProjTaskN;
+  gProjView.sel = gProjView.top = 0;
+}
+
+// Shared empty/unpaired explainer. An empty list with no words reads as a bug,
+// so both screens say what to do instead of showing nothing.
+static bool drawPipeEmpty(const char* title) {
+  int W = display.width();
+  if (badgePaired() && gPipe.np) return false;
+
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt(title, F_HEAD, 8, 15, GxEPD_WHITE);
   if (!badgePaired()) {
-    display.fillRect(0, 0, display.width(), 22, GxEPD_BLACK);
-    textAt("PIPELINE", F_HEAD, 8, 15, GxEPD_WHITE);
     textAt("Badge not paired.", F_BODY, 8, 48, GxEPD_BLACK);
-    textAt("Menu > Tools > Pair Badge", F_BOLD8, 8, 72, GxEPD_BLACK);
-    textAt("Links this badge to your", F_BOLD8, 8, 90, GxEPD_BLACK);
-    textAt("dashboard account.", F_BOLD8, 8, 106, GxEPD_BLACK);
+    textAt("Menu > Tools > Pair Badge", F_BOLD8, 8, 74, GxEPD_BLACK);
+    textAt("Links this badge to your", F_BOLD8, 8, 92, GxEPD_BLACK);
+    textAt("dashboard account.", F_BOLD8, 8, 110, GxEPD_BLACK);
+  } else if (gPipe.n) {
+    // Tasks but no projects: either the server's project query failed, or this
+    // badge is talking to a deployment that predates the P line. Saying
+    // "nothing assigned" here would be a flat lie, and the cached tasks are
+    // still real — so name the actual problem.
+    textAt("No project data.", F_BODY, 8, 52, GxEPD_BLACK);
+    textAt("Tasks are cached, but the", F_BOLD8, 8, 78, GxEPD_BLACK);
+    textAt("server sent no projects.", F_BOLD8, 8, 96, GxEPD_BLACK);
+  } else if (gPipe.syncedAt) {
+    textAt("Nothing assigned.", F_BODY, 8, 52, GxEPD_BLACK);
+    textAt("You're clear.", F_BOLD8, 8, 78, GxEPD_BLACK);
+  } else {
+    textAt("Not synced yet.", F_BODY, 8, 52, GxEPD_BLACK);
+    textAt("Hold LEFT to sync.", F_BOLD8, 8, 78, GxEPD_BLACK);
+    textAt("Needs USB power.", F_BOLD8, 8, 96, GxEPD_BLACK);
+  }
+  if (gSyncMsg[0]) textAtFit(gSyncMsg, F_BOLD8, 8, 118, W - 16);
+  return true;
+}
+
+// Four rows, not five: each carries a name AND a progress bar, so it needs the
+// height. PROJ_DY must stay in step with PROJ_ROWS — 26 + 4*23 = 118, which is
+// the last baseline that clears the 122 px panel.
+static const int PROJ_ROWS = 4, PROJ_Y0 = 26, PROJ_DY = 23;
+
+// A project row: name, "done/total", and a bar underneath.
+//
+// The bar is the point of this screen. A count alone ("3/10") makes you do
+// arithmetic; a bar is read at a glance from across a desk, which is the only
+// distance a badge is ever read from.
+static void drawProjectRow(const PipeProject& p, int top, bool sel) {
+  int W = display.width();
+  // Selection is a solid left edge rather than an inverted row. Inverting would
+  // have to invert the progress bar too, and a white-on-black bar at 6 px reads
+  // as noise on e-paper.
+  if (sel) display.fillRect(2, top, 4, PROJ_DY - 5, GxEPD_BLACK);
+
+  char cnt[16];
+  snprintf(cnt, sizeof(cnt), "%u/%u", (unsigned)p.done, (unsigned)p.total);
+  int cw = (int)textW(cnt, F_BOLD8);
+  int base = top + 10;                       // text baseline within the row
+  textAt(cnt, F_BOLD8, W - 8 - cw, base, GxEPD_BLACK);
+
+  // Clip the name against where the count actually landed, not a guessed budget.
+  char clip[40];
+  int nameMax = (W - 8 - cw - 6) - 12;
+  if (nameMax < 16) nameMax = 16;
+  textAt(fitEllipsis(p.name, F_BOLD8, nameMax, clip, sizeof(clip)),
+         F_BOLD8, 12, base, GxEPD_BLACK);
+
+  // Track, then fill. Integer maths, rounded down, with two deliberate
+  // exceptions: any progress at all shows at least one pixel, and only a
+  // genuinely complete project fills the track. Otherwise 1/40 looks identical
+  // to 0/40, and 39/40 looks identical to done.
+  int bx = 12, bw = W - 20 - bx, by = top + 14, bh = 6;
+  display.drawRect(bx, by, bw, bh, GxEPD_BLACK);
+  if (p.total) {
+    int fill = (int)((uint32_t)(bw - 2) * p.done / p.total);
+    if (fill <= 0 && p.done > 0)      fill = 1;
+    if (fill >= bw - 2 && p.done < p.total) fill = bw - 3;
+    if (fill > 0) display.fillRect(bx + 1, by + 1, fill, bh - 2, GxEPD_BLACK);
+  }
+}
+
+static void drawPipeline() {
+  int W = display.width();
+  if (drawPipeEmpty("PIPELINE")) return;
+
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt("PIPELINE", F_HEAD, 8, 15, GxEPD_WHITE);
+
+  // Header hint: open task count and cache age. This is where it has to go —
+  // the four rows reach y=118 and there is no footer left to put it in.
+  char hint[20], age[8];
+  syncAgeShort(age, sizeof(age));
+  snprintf(hint, sizeof(hint), "%u open %s", (unsigned)gPipe.total, age);
+  textAt(hint, F_BOLD8, W - 8 - (int)textW(hint, F_BOLD8), 15, GxEPD_WHITE);
+
+  gPipeView.n = (int8_t)gPipe.np;
+  if (gPipeView.sel >= gPipeView.n) gPipeView.sel = (int8_t)(gPipeView.n - 1);
+  if (gPipeView.sel < 0) gPipeView.sel = 0;
+
+  for (int r = 0; r < PROJ_ROWS; ++r) {
+    int i = gPipeView.top + r;
+    if (i >= (int)gPipe.np) break;
+    drawProjectRow(gPipe.p[i], PROJ_Y0 + r * PROJ_DY, i == gPipeView.sel);
+  }
+
+  if (gPipe.np > PROJ_ROWS) {                    // track + proportional thumb
+    int tx = W - 7, ty = 26, th = 92;
+    display.drawRect(tx, ty, 5, th, GxEPD_BLACK);
+    int thumbH = th * PROJ_ROWS / gPipe.np; if (thumbH < 8) thumbH = 8;
+    int thumbY = ty + (th - thumbH) * gPipeView.top / (gPipe.np - PROJ_ROWS);
+    display.fillRect(tx + 1, thumbY + 1, 3, thumbH - 2, GxEPD_BLACK);
+  }
+}
+
+// One project's open tasks. Title-only rows — the project is already named in
+// the header, so repeating it on every row would spend the width twice.
+static const char* projRowLabel(int i, char*, size_t) {
+  return gPipe.t[gProjTasks[i]].title;
+}
+static const char* projRowValue(int i, char* b, size_t n) {
+  return dueLabel(gPipe.t[gProjTasks[i]].due, b, n);
+}
+
+static void drawProject() {
+  int W = display.width();
+  // gProjSel is set from a bounds-checked selection, but this screen can also be
+  // reached by a repaint after the cache changed underneath it. Falling back to
+  // the project list beats indexing past gPipe.np.
+  if (gProjSel < 0 || gProjSel >= (int)gPipe.np) { drawPipeline(); return; }
+  const PipeProject& p = gPipe.p[gProjSel];
+
+  // The project name IS the title here, so it gets the header — clipped against
+  // the hint's measured width rather than a guess.
+  char hint[16];
+  snprintf(hint, sizeof(hint), "%u/%u", (unsigned)p.done, (unsigned)p.total);
+  int hw = (int)textW(hint, F_BOLD8);
+
+  if (gProjTaskN == 0) {
+    display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+    char clip[40];
+    textAt(fitEllipsis(p.name, F_HEAD, W - 24 - hw, clip, sizeof(clip)),
+           F_HEAD, 8, 15, GxEPD_WHITE);
+    textAt(hint, F_BOLD8, W - 8 - hw, 15, GxEPD_WHITE);
+    // Reachable when every open task in this project belongs to a page of the
+    // list the server truncated — the counts are whole-project, the task rows
+    // are the top twelve overall.
+    textAt("No open tasks cached.", F_BODY, 8, 56, GxEPD_BLACK);
+    textAt("Hold LEFT to sync.", F_BOLD8, 8, 82, GxEPD_BLACK);
     return;
   }
 
-  char hint[16], age[8];
-  syncAgeShort(age, sizeof(age));
-  if (gPipe.total > gPipe.n) snprintf(hint, sizeof(hint), "%u/%u %s", gPipe.n, gPipe.total, age);
-  else                       snprintf(hint, sizeof(hint), "%u %s", gPipe.n, age);
-
-  gPipeView.n = (int8_t)gPipe.n;
-  if (gPipeView.sel >= gPipeView.n) gPipeView.sel = gPipeView.n ? (int8_t)(gPipeView.n - 1) : 0;
-  drawListCb("PIPELINE", gPipeView, hint, pipeRowLabel, pipeRowValue);
-
-  if (gPipe.n == 0) {
-    if (gPipe.syncedAt) {
-      textAt("Nothing assigned.", F_BODY, 20, 56, GxEPD_BLACK);
-      textAt("You're clear.", F_BOLD8, 20, 80, GxEPD_BLACK);
-    } else {
-      textAt("Not synced yet.", F_BODY, 20, 56, GxEPD_BLACK);
-      textAt("LEFT = sync now (needs USB)", F_BOLD8, 20, 80, GxEPD_BLACK);
-    }
-    if (gSyncMsg[0]) textAt(gSyncMsg, F_BOLD8, 20, 100, GxEPD_BLACK);
-  }
+  // Use the RETURN value, not the scratch buffer: fitEllipsis leaves `clip`
+  // untouched and hands back the original pointer when the string already fits.
+  char clip[40];
+  drawListCb(fitEllipsis(p.name, F_HEAD, W - 24 - hw, clip, sizeof(clip)),
+             gProjView, hint, projRowLabel, projRowValue);
 }
 
 // Word-wrapped block, for the one screen with room for prose.
@@ -3239,9 +3460,10 @@ static void drawFwUp() {
     case FW_IDLE:
       textAt("Check the dashboard for", F_BODY, 8, 46, GxEPD_BLACK);
       textAt("newer firmware.", F_BODY, 8, 66, GxEPD_BLACK);
-      textAt(badgePaired() ? "RIGHT = check    HOME = back"
-                           : "Not paired - Tools > Pair Badge",
-             F_BOLD8, 8, 112, GxEPD_BLACK);
+      // An unpaired badge has no token to check with, so it gets the reason
+      // instead of an action it cannot take.
+      if (!badgePaired()) textAt("Tools > Pair Badge first.", F_BOLD8, 8, 90, GxEPD_BLACK);
+      drawPrompt("HOME = back", badgePaired() ? "RIGHT = check" : nullptr);
       break;
 
     case FW_CHECKING:
@@ -3254,7 +3476,7 @@ static void drawFwUp() {
       textAt("Up to date", F_NAME11, 8, 54, GxEPD_BLACK);
       snprintf(b, sizeof(b), "Running %s", FW_VERSION);
       textAt(b, F_BOLD8, 8, 76, GxEPD_BLACK);
-      textAt("RIGHT = check again  HOME = back", F_BOLD8, 8, 112, GxEPD_BLACK);
+      drawPrompt("HOME = back", "RIGHT = check again");
       break;
 
     case FW_AVAILABLE: {
@@ -3272,7 +3494,7 @@ static void drawFwUp() {
         snprintf(b, sizeof(b), "%u KB download", (unsigned)(gFwBytes / 1024));
         textAt(b, F_BOLD8, 8, 66, GxEPD_BLACK);
       }
-      textAt("RIGHT = install   HOME = later", F_BOLD8, 8, 112, GxEPD_BLACK);
+      drawPrompt("HOME = later", "RIGHT = install");
       break;
     }
 
@@ -3309,7 +3531,7 @@ static void drawFwUp() {
       // the firmware it was running before, because the boot partition is only
       // switched after the image has already verified.
       textAt("Still on the old version.", F_BOLD8, 8, 88, GxEPD_BLACK);
-      textAt("RIGHT = retry    HOME = back", F_BOLD8, 8, 112, GxEPD_BLACK);
+      drawPrompt("HOME = back", "RIGHT = retry");
       break;
   }
 }
@@ -3318,72 +3540,38 @@ static const char* const ST_NAMES[]   = { "To do", "In progress", "In review", "
 static const char* const PRIO_NAMES[] = { "Low", "Medium", "High" };
 
 static void drawTask() {
-  if (gPipeSel < 0 || gPipeSel >= gPipe.n) { drawPipeline(); return; }
-  const PipeTask& t = gPipe.t[gPipeSel];
+  // gPipeSel indexes the FILTERED list built for this project, not gPipe.t.
+  if (gPipeSel < 0 || gPipeSel >= gProjTaskN) { drawProject(); return; }
+  const PipeTask& t = gPipe.t[gProjTasks[gPipeSel]];
   int W = display.width();
 
   display.fillRect(0, 0, W, 22, GxEPD_BLACK);
-  char hd[24]; snprintf(hd, sizeof(hd), "%d of %u", gPipeSel + 1, gPipe.n);
+  char hd[24]; snprintf(hd, sizeof(hd), "%d of %d", gPipeSel + 1, gProjTaskN);
   textAt("TASK", F_HEAD, 8, 15, GxEPD_WHITE);
   textAt(hd, F_BOLD8, W - 8 - (int)textW(hd, F_BOLD8), 15, GxEPD_WHITE);
 
   drawWrapped(t.title, F_BODY, 8, 40, W - 16, 16, 3);
 
   display.drawFastHLine(8, 92, W - 16, GxEPD_BLACK);
-  char l[64], db[16];
-  snprintf(l, sizeof(l), "%s", t.project[0] ? t.project : "(no project)");
-  textAt(l, F_BOLD8, 8, 106, GxEPD_BLACK);
-  snprintf(l, sizeof(l), "%s  %s  %s",
+
+  // Two strings share this baseline: project on the left, status on the right.
+  // They used to be drawn independently, so a 24-character project name and a
+  // wide status ("Fri 31  In Review  High") overlapped in the middle. Measure
+  // the right one first, then clip the left against what is actually left over.
+  char meta[64], db[16];
+  snprintf(meta, sizeof(meta), "%s  %s  %s",
            dueLabel(t.due, db, sizeof(db)),
            ST_NAMES[t.status < 4 ? t.status : 0],
            PRIO_NAMES[t.prio < 3 ? t.prio : 1]);
-  textAt(l, F_BOLD8, W - 8 - (int)textW(l, F_BOLD8), 106, GxEPD_BLACK);
-}
+  int mw = (int)textW(meta, F_BOLD8);
+  textAt(meta, F_BOLD8, W - 8 - mw, 106, GxEPD_BLACK);
 
-// Home page 3. Deliberately uses ABSOLUTE dates, not relative ones: deep sleep
-// parks on the start page and that image then sits on the glass for hours or
-// days, so "due in 2 days" would quietly become a lie. A date cannot go stale.
-static void drawPipeSummary() {
-  int W = display.width();
-  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
-  textAt("PIPELINE", F_HEAD, 8, 15, GxEPD_WHITE);
-  char pb[8]; snprintf(pb, sizeof(pb), "%d%%", gPct);
-  textAt(pb, F_BOLD8, W - 8 - (int)textW(pb, F_BOLD8), 15, GxEPD_WHITE);
-
-  if (!badgePaired() || gPipe.n == 0) {
-    drawCentered(badgePaired() ? "Nothing assigned" : "Not paired", F_NAME11, 66);
-    textAt(badgePaired() ? "You're clear." : "Tools > Pair Badge",
-           F_BOLD8, 8, 110, GxEPD_BLACK);
-    return;
-  }
-
-  // Big number: how many are open. That is the one fact worth reading across a
-  // room, which is what a badge is for.
-  char big[8]; snprintf(big, sizeof(big), "%u", gPipe.total ? gPipe.total : gPipe.n);
-  textAt(big, F_BANNER, 8, 74, GxEPD_BLACK);
-  int bx = 8 + (int)textW(big, F_BANNER) + 10;
-  textAt("open", F_BODY, bx, 56, GxEPD_BLACK);
-  textAt("tasks", F_BODY, bx, 74, GxEPD_BLACK);
-
-  display.drawFastHLine(8, 84, W - 16, GxEPD_BLACK);
-  textAt("NEXT", F_BOLD8, 8, 100, GxEPD_BLACK);
-
-  const PipeTask& t = gPipe.t[0];
-  char lb[48];
-  textAt(fitEllipsis(t.title, F_BOLD8, W - 60, lb, sizeof(lb)), F_BOLD8, 44, 100, GxEPD_BLACK);
-  if (t.due) {
-    time_t tt = (time_t)DAY_EPOCH + (time_t)t.due * 86400;
-    struct tm tmv; gmtime_r(&tt, &tmv);
-    char db[16]; snprintf(db, sizeof(db), "due %d/%d", tmv.tm_mon + 1, tmv.tm_mday);
-    textAt(db, F_BOLD8, 8, 118, GxEPD_BLACK);
-  } else {
-    textAt("no due date", F_BOLD8, 8, 118, GxEPD_BLACK);
-  }
-  char age[8];
-  if (syncAgeShort(age, sizeof(age))[0]) {
-    char sa[24]; snprintf(sa, sizeof(sa), "synced %s", age);
-    textAt(sa, F_BOLD8, W - 8 - (int)textW(sa, F_BOLD8), 118, GxEPD_BLACK);
-  }
+  char clip[40];
+  int projMax = (W - 8 - mw - 8) - 8;
+  if (projMax < 16) projMax = 16;
+  textAt(fitEllipsis(t.project[0] ? t.project : "(no project)",
+                     F_BOLD8, projMax, clip, sizeof(clip)),
+         F_BOLD8, 8, 106, GxEPD_BLACK);
 }
 
 // ---- pairing (RFC 8628 device authorization grant) --------------------------
@@ -3416,15 +3604,15 @@ static void drawPair() {
     textAt("PAIR BADGE", F_HEAD, 8, 15, GxEPD_WHITE);
     if (badgePaired() && gPairPhase == PP_IDLE) {
       textAt("Already paired to", F_BODY, 8, 44, GxEPD_BLACK);
-      textAt(gCardName, F_NAME10, 8, 66, GxEPD_BLACK);
-      textAt("RIGHT = pair again  HOME = back", F_BOLD8, 8, 112, GxEPD_BLACK);
+      textAtFit(gCardName, F_NAME10, 8, 66, W - 16);
+      drawPrompt("HOME = back", "RIGHT = pair again");
       return;
     }
-    if (gPairMsg[0]) textAt(gPairMsg, F_BODY, 8, 44, GxEPD_BLACK);
+    if (gPairMsg[0]) textAtFit(gPairMsg, F_BODY, 8, 44, W - 16);
     else             textAt("Links this badge to you.", F_BODY, 8, 44, GxEPD_BLACK);
-    textAt("You'll scan a code with your", F_BOLD8, 8, 68, GxEPD_BLACK);
-    textAt("phone and tap Pair.", F_BOLD8, 8, 84, GxEPD_BLACK);
-    textAt("RIGHT = start    HOME = back", F_BOLD8, 8, 112, GxEPD_BLACK);
+    textAt("Scan the code with your", F_BOLD8, 8, 68, GxEPD_BLACK);
+    textAt("phone, then tap Pair.", F_BOLD8, 8, 84, GxEPD_BLACK);
+    drawPrompt("HOME = back", "RIGHT = start");
     return;
   }
 
@@ -3440,17 +3628,17 @@ static void drawPair() {
     display.fillRect(0, 0, W, 22, GxEPD_BLACK);
     textAt("CONFIRM", F_HEAD, 8, 15, GxEPD_WHITE);
     textAt("Pair with", F_BODY, 8, 46, GxEPD_BLACK);
-    textAt(gPairWho, F_NAME11, 8, 74, GxEPD_BLACK);
-    textAt("RIGHT = yes     HOME = no", F_BOLD8, 8, 112, GxEPD_BLACK);
+    textAtFit(gPairWho, F_NAME11, 8, 74, W - 16);
+    drawPrompt("HOME = no", "RIGHT = yes");
     return;
   }
 
   if (gPairPhase == PP_DONE) {
     display.fillRect(0, 0, W, 22, GxEPD_BLACK);
     textAt("PAIRED", F_HEAD, 8, 15, GxEPD_WHITE);
-    textAt(gCardName, F_NAME11, 8, 52, GxEPD_BLACK);
-    textAt(gCardTitle, F_BODY, 8, 76, GxEPD_BLACK);
-    textAt("HOME = done", F_BOLD8, 8, 112, GxEPD_BLACK);
+    textAtFit(gCardName,  F_NAME11, 8, 52, W - 16);
+    textAtFit(gCardTitle, F_BODY,   8, 76, W - 16);
+    drawPrompt("HOME = done", nullptr);
     return;
   }
 
@@ -3461,26 +3649,20 @@ static void drawPair() {
     // large type with the URL spelled out, rather than an unreadable QR.
     tx = 8;
     textAt("Go to", F_BOLD8, 8, 24, GxEPD_BLACK);
-    textAt(gPairUrl, F_BOLD8, 8, 40, GxEPD_BLACK);
+    textAtFit(gPairUrl, F_BOLD8, 8, 40, W - 16);
     textAt(gPairCode, F_BANNER, 8, 84, GxEPD_BLACK);
-    textAt("HOME = cancel", F_BOLD8, 8, 116, GxEPD_BLACK);
+    drawPrompt("HOME = cancel", nullptr, 116);
     return;
   }
   textAt("1. Scan", F_BOLD8, tx, 24, GxEPD_BLACK);
   textAt("2. Tap Pair", F_BOLD8, tx, 40, GxEPD_BLACK);
   textAt(gPairCode, F_NAME10, tx, 68, GxEPD_BLACK);
-  if (gPairMsg[0]) textAt(gPairMsg, F_BOLD8, tx, 92, GxEPD_BLACK);
+  if (gPairMsg[0]) textAtFit(gPairMsg, F_BOLD8, tx, 92, W - 8 - tx);
   textAt("HOME = cancel", F_BOLD8, tx, 116, GxEPD_BLACK);
 }
 
-static void drawPages() {
-  switch (gPage) {
-    case 0:  drawIdCard();      break;
-    case 1:  drawBanner();      break;
-    case 2:  drawAuth();        break;
-    default: drawPipeSummary(); break;
-  }
-}
+// Home. One screen, deliberately: see NUM_PAGES.
+static void drawPages() { drawIdCard(); }
 
 // ===========================================================================
 //  Navigation
@@ -3497,6 +3679,21 @@ static void openMenu(MenuId id = MENU_ROOT) { gMenuId = id; gotoState(ST_MENU); 
 static void renderMenuMove() {
   if (gMenuFullRefresh) renderUI();
   else renderRegion(0, LIST_Y0 - 16, display.width(), LIST_ROWS * LIST_DY + 4);
+}
+// Same idea for the project list, which does not use the shared list chrome and
+// so does not sit in the same band. Without this, every row move on the one
+// screen people scroll most cost a full 1.7 s refresh.
+static void renderProjMove() {
+  if (gMenuFullRefresh) renderUI();
+  else renderRegion(0, PROJ_Y0 - 6, display.width(), PROJ_ROWS * PROJ_DY + 6);
+}
+// Scroll `v` so that its current selection is inside the visible window.
+// listMove does this as it moves; the task pager sets .sel directly and would
+// otherwise leave the selection scrolled off the list it returns to.
+static void listReveal(ListView& v, int rows = LIST_ROWS) {
+  if (v.sel < v.top)             v.top = v.sel;
+  if (v.sel >= v.top + rows)     v.top = (int8_t)(v.sel - rows + 1);
+  if (v.top < 0)                 v.top = 0;
 }
 static void launchSelected() {
   int sel = gMenuView[gMenuId].sel;
@@ -3519,19 +3716,23 @@ static void launchSelected() {
       else               openMenu(MENU_ROOT);
       break;
     case MENU_TOOLS:
-      if      (sel == 0) { gotoState(ST_QR); }
-      else if (sel == 1) { gotoState(ST_CLOCK); }
-      else if (sel == 2) { swReset();  gotoState(ST_STOPWATCH); }
-      else if (sel == 3) { tmReset();  gotoState(ST_TIMER); }
-      else if (sel == 4) { i2cScan(); gI2cView.sel = gI2cView.top = 0; gotoState(ST_I2C); }
-      else if (sel == 5) { gotoState(ST_SETUP); }
-      else if (sel == 6) { gNetMsg[0] = 0; gotoState(ST_NET); }
-      else if (sel == 7) { battRead(); gSysPage = 0; gotoState(ST_SYSINFO); }
-      else if (sel == 8) { gHwView.sel = gHwView.top = 0; gotoState(ST_HWINFO); }
-      else if (sel == 9) { battRead(); gotoState(ST_BATTADV); }
-      else if (sel == 10) { gPairPhase = PP_IDLE; gPairMsg[0] = 0; gotoState(ST_PAIR); }
-      else if (sel == 11) { gFwPhase = FW_IDLE; gFwMsg[0] = 0; gotoState(ST_FWUP); }
-      else               openMenu(MENU_ROOT);
+      switch (sel) {
+        case TL_BANNER:    gotoState(ST_BANNER); break;
+        case TL_AUTH:      gotoState(ST_AUTH);   break;
+        case TL_QR:        gotoState(ST_QR);     break;
+        case TL_CLOCK:     gotoState(ST_CLOCK);  break;
+        case TL_STOPWATCH: swReset(); gotoState(ST_STOPWATCH); break;
+        case TL_TIMER:     tmReset(); gotoState(ST_TIMER);     break;
+        case TL_I2C:       i2cScan(); gI2cView.sel = gI2cView.top = 0; gotoState(ST_I2C); break;
+        case TL_SETUP:     gotoState(ST_SETUP); break;
+        case TL_NET:       gNetMsg[0] = 0; gotoState(ST_NET); break;
+        case TL_SYSINFO:   battRead(); gSysPage = 0; gotoState(ST_SYSINFO); break;
+        case TL_HWINFO:    gHwView.sel = gHwView.top = 0; gotoState(ST_HWINFO); break;
+        case TL_BATTADV:   battRead(); gotoState(ST_BATTADV); break;
+        case TL_PAIR:      gPairPhase = PP_IDLE; gPairMsg[0] = 0; gotoState(ST_PAIR); break;
+        case TL_FWUP:      gFwPhase = FW_IDLE; gFwMsg[0] = 0; gotoState(ST_FWUP); break;
+        default:           openMenu(MENU_ROOT); break;
+      }
       break;
     default: break;
   }
@@ -3540,11 +3741,22 @@ static void launchSelected() {
 // ===========================================================================
 //  Per-screen key handlers   (idx: B_HOME/B_LEFT/B_RIGHT/B_UP/B_DOWN)
 // ===========================================================================
+// Home. Only two keys do anything, and that is the design: a badge you glance at
+// should not have four screens hiding behind an arrow you pressed by accident.
+//   LEFT  -> pipeline      (long LEFT syncs, handled globally in onButton)
+//   DOWN  -> menu
+//   RIGHT -> nothing. RIGHT means "select", and there is nothing here to select.
+//   UP    -> nothing.
+//   HOME  -> already home; a repaint is the honest response to "take me home".
 static void keyPages(int idx, bool) {
   if      (idx == B_HOME)  gotoPage(0);
-  else if (idx == B_RIGHT) gotoPage(gPage + 1);
-  else if (idx == B_LEFT || idx == B_UP) gotoPage(gPage - 1);
+  else if (idx == B_LEFT)  { gPipeView.sel = gPipeView.top = 0; gotoState(ST_PIPELINE); }
   else if (idx == B_DOWN)  openMenu();
+}
+// Badge Front / Auth Mark: no controls of their own, so every key steps back to
+// where you came from. Reached only from Tools.
+static void keyCardFace(int idx, bool) {
+  if (idx == B_HOME || idx == B_LEFT || idx == B_RIGHT) openMenu(MENU_TOOLS);
 }
 static void keyMenu(int idx, bool) {
   ListView& v = gMenuView[gMenuId];
@@ -3811,6 +4023,18 @@ static void doSyncUi(bool interactive = true) {
   bool identityChanged = strcmp(wasName, gCardName) || strcmp(wasTitle, gCardTitle) ||
                          strcmp(wasId, gCardId);
 
+  // Where to hand the screen back to.
+  //
+  // Normally that is wherever we came from — but a successful sync replaces the
+  // entire cache and resets gProjSel to 0, which leaves ST_PROJECT and ST_TASK
+  // describing a filtered list built from the PREVIOUS sync's rows. Redrawing
+  // them would show the old project's task titles under the new project's name.
+  // Step back out to the project list instead: it is the level that is still
+  // meaningful after the data underneath changed.
+  State back = prevState;
+  if (gLastSync == SY_OK && (prevState == ST_PROJECT || prevState == ST_TASK))
+    back = ST_PIPELINE;
+
   if (takeOver) {
     // Final frame: say what happened, hold it long enough to read, then hand the
     // screen back. gSyncMsg already carries the outcome in the same words the
@@ -3825,37 +4049,48 @@ static void doSyncUi(bool interactive = true) {
     }
     // A failure is worth reading twice; a success only needs acknowledging.
     delay(gSyncFailed ? 2600 : 1200);
-    gState = prevState;
+    gState = back;
     renderUI();
     gLastActivity = millis();   // the hold above is not idle time either
     return;
   }
 
+  // Background sync: gState was never taken over, so it still equals prevState.
+  if (gState != back) { gState = back; renderUI(); return; }
   if (syncScreenVisible() || (identityChanged && gState == ST_PAGES && gPage == 0)) {
     renderUI();
   }
 }
 
-static void keyPipeline(int idx, bool longPress) {
-  if      (idx == B_HOME)  openMenu(MENU_ROOT);
-  // LEFT, not DOWN. On every other list in this firmware UP/DOWN scroll, and
-  // this is the one list that routinely runs past five rows — binding a
-  // 15-second radio session to DOWN would fire it every time someone tried to
-  // reach task 6. Long-press DOWN works too, for muscle memory.
-  else if (idx == B_LEFT)  doSyncUi();
-  else if (idx == B_DOWN && longPress) doSyncUi();
-  else if (idx == B_UP)    { if (gPipe.n) { listMove(gPipeView, -1); renderMenuMove(); } }
-  else if (idx == B_DOWN)  { if (gPipe.n) { listMove(gPipeView, +1); renderMenuMove(); } }
-  else if (idx == B_RIGHT) { if (gPipe.n) { gPipeSel = gPipeView.sel; gotoState(ST_TASK); } }
+// Level 1 of the drill-down: projects. HOME steps back to the home card, which
+// is one level up whichever way you got here. Sync is long-LEFT and is handled
+// globally in onButton(), so nothing here binds it — a short press that fired a
+// 15-second radio session was the old behaviour and it was too easy to trigger.
+static void keyPipeline(int idx, bool) {
+  if      (idx == B_HOME)  gotoPage(0);
+  else if (idx == B_UP)    { if (gPipe.np) { listMove(gPipeView, -1, PROJ_ROWS); renderProjMove(); } }
+  else if (idx == B_DOWN)  { if (gPipe.np) { listMove(gPipeView, +1, PROJ_ROWS); renderProjMove(); } }
+  else if (idx == B_RIGHT) {
+    if (gPipe.np) { gProjSel = gPipeView.sel; projTasksBuild(); gotoState(ST_PROJECT); }
+  }
 }
 
+// Level 2: one project's tasks.
+static void keyProject(int idx, bool) {
+  if      (idx == B_HOME || idx == B_LEFT) gotoState(ST_PIPELINE);
+  else if (idx == B_UP)    { if (gProjTaskN) { listMove(gProjView, -1); renderMenuMove(); } }
+  else if (idx == B_DOWN)  { if (gProjTaskN) { listMove(gProjView, +1); renderMenuMove(); } }
+  else if (idx == B_RIGHT) { if (gProjTaskN) { gPipeSel = gProjView.sel; gotoState(ST_TASK); } }
+}
+
+// Level 3: one task. gPipeSel indexes gProjTasks, not gPipe.t — drawTask maps
+// through, so the detail screen follows the filtered list you were reading.
 static void keyTask(int idx, bool) {
-  if      (idx == B_HOME)  openMenu(MENU_ROOT);
-  else if (idx == B_LEFT || idx == B_RIGHT) gotoState(ST_PIPELINE);
-  // UP/DOWN page through tasks without going back to the list, which is the
-  // natural thing to do once you are reading them.
-  else if (idx == B_UP)   { if (gPipeSel > 0)           { gPipeSel--; gPipeView.sel = (int8_t)gPipeSel; renderUI(); } }
-  else if (idx == B_DOWN) { if (gPipeSel + 1 < gPipe.n) { gPipeSel++; gPipeView.sel = (int8_t)gPipeSel; renderUI(); } }
+  if      (idx == B_HOME || idx == B_LEFT) gotoState(ST_PROJECT);
+  // UP/DOWN page through the project's tasks without going back to the list,
+  // which is the natural thing to do once you are reading them.
+  else if (idx == B_UP)   { if (gPipeSel > 0)              { gPipeSel--; gProjView.sel = (int8_t)gPipeSel; listReveal(gProjView); renderUI(); } }
+  else if (idx == B_DOWN) { if (gPipeSel + 1 < gProjTaskN) { gPipeSel++; gProjView.sel = (int8_t)gPipeSel; listReveal(gProjView); renderUI(); } }
 }
 
 // ---- pairing ----------------------------------------------------------------
@@ -4123,7 +4358,10 @@ static const Screen SCREENS[] = {
   /* ST_CLOCK    */ { drawClock,    keyClock,    SF_TICK_1S },
   /* ST_NET      */ { drawNet,      keyNet,      SF_NO_SLEEP },
   /* ST_SETUP    */ { drawSetup,    keySetup,    SF_NO_SLEEP },
+  /* ST_BANNER   */ { drawBanner,   keyCardFace, 0 },
+  /* ST_AUTH     */ { drawAuth,     keyCardFace, 0 },
   /* ST_PIPELINE */ { drawPipeline, keyPipeline, 0 },
+  /* ST_PROJECT  */ { drawProject,  keyProject,  0 },
   /* ST_TASK     */ { drawTask,     keyTask,     0 },
   // SF_NO_SLEEP only on the pairing screen: it waits on a phone, so no button is
   // pressed for minutes at a time and gLastActivity never moves. The sync path
@@ -4163,9 +4401,34 @@ static void leaveState() {
   // the dashboard may have published something else.
   gFwPhase = FW_IDLE;
 }
+// Where a long-LEFT sync is allowed to fire.
+//
+// Not everywhere, for two different reasons. In a game LEFT is a move, and
+// spending fifteen seconds of radio because someone leaned on it mid-Snake is
+// indefensible. On the radio screens (setup portal, Wi-Fi/OTA, pairing, the
+// update flow) a second radio session would fight the one already running —
+// badgeSync() calls radioBegin()/radioEnd() and would tear theirs down.
+static bool syncAllowedHere() {
+  if (SCREENS[gState].flags & SF_GAME) return false;
+  switch (gState) {
+    case ST_SETUP: case ST_NET: case ST_PAIR: case ST_SYNC: case ST_FWUP: return false;
+    default: return true;
+  }
+}
+
+// The two global gestures. Both are long presses, because both are things you
+// mean to do and neither should be one stray press away.
+//
+//   long HOME  — out of anywhere, all the way to the home card.
+//   long LEFT  — sync: time, identity, projects, tasks.
+//
+// Short presses belong to the screen. The one rule every screen keeps is that
+// HOME goes back exactly one level, so HOME repeated walks you out the way you
+// came in and long HOME is the shortcut for doing that until it stops.
 static void onButton(int idx, bool longPress) {
   uiBeep();
-  if (longPress && idx == B_HOME) { leaveState(); gotoPage(0); return; }   // global escape
+  if (longPress && idx == B_HOME) { leaveState(); gotoPage(0); return; }
+  if (longPress && idx == B_LEFT && syncAllowedHere()) { doSyncUi(); return; }
   SCREENS[gState].key(idx, longPress);
 }
 
@@ -4231,7 +4494,7 @@ void setup() {
 
   // Menu row counts come from MENUS[] rather than being written out a second time.
   for (int i = 0; i < MENU_COUNT; ++i) gMenuView[i].n = MENUS[i].n;
-  gState = ST_PAGES; gPage = constrain((int)sStartPage, 0, NUM_PAGES - 1);
+  gState = ST_PAGES; gPage = 0;
   battRead();            // so the card header shows a real % on first paint
   renderUI();            // one clean full refresh at boot
   gPctPainted = gPct; gChgPainted = gCharging;
@@ -4277,7 +4540,7 @@ static void lightSleepUntilButton() {
 //  3. Silence the buzzer and drop the radio, so nothing is left driven.
 static void deepSleepNow() {
   leaveState();                                   // radio off, stop stopwatch/timer
-  int target = constrain((int)sStartPage, 0, NUM_PAGES - 1);
+  const int target = 0;                            // home is the ID card, always
   battRead();
   // Skip the repaint if the panel already holds exactly this image — the common
   // "boot, don't touch it, sleep" path would otherwise redraw the same card twice.
