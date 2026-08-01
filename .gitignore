@@ -1,4 +1,5 @@
 .pio
+.DS_Store
 
 # Real WiFi / OTA credentials — never commit. Template is include/secrets.example.h
 include/secrets.h

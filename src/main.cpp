@@ -174,7 +174,7 @@ static const char* gResetReason = "?";
 // The image also has to *contain* FW_VERSION as a literal for
 // scripts/publish-firmware.mjs to check, which is what catches the classic
 // mistake of bumping the number and publishing yesterday's binary.
-#define FW_SEMVER  "1.5.0"
+#define FW_SEMVER  "1.5.1"
 #define FW_VERSION "Labs Id v" FW_SEMVER
 
 // Identity is RUNTIME now, not compile-time. Once the badge is paired it pulls
@@ -182,9 +182,9 @@ static const char* gResetReason = "?";
 // one firmware image serves every badge and whoever pairs it owns it. The
 // defines below are only the pre-pairing fallback — what a freshly flashed,
 // never-paired badge shows.
-#define CARD_NAME_DEFAULT  "Austin Lawrence"
-#define CARD_TITLE_DEFAULT "Founder & CEO"
-#define CARD_ID_DEFAULT    "ID-0001"
+#define CARD_NAME_DEFAULT  "Melwin"
+#define CARD_TITLE_DEFAULT "Product CIA"
+#define CARD_ID_DEFAULT    "ID-200"
 static char gCardName[40]  = CARD_NAME_DEFAULT;
 static char gCardTitle[40] = CARD_TITLE_DEFAULT;
 static char gCardId[20]    = CARD_ID_DEFAULT;
@@ -1298,6 +1298,10 @@ static bool radioBegin(uint32_t timeoutMs = 15000, bool withWeb = true) {
   if (!handlerInstalled) { WiFi.onEvent(wifiOnEvent); handlerInstalled = true; }
   WiFi.persistent(false);                  // don't wear flash rewriting the same creds
   WiFi.mode(WIFI_STA);
+  // Explicitly full power: the portal drops TX power to spare the rail, and that
+  // setting is global and sticky. Station mode is the opposite trade — telemetry
+  // has recorded RSSI down to -96 dBm, so range here is worth the current.
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);
   // Modem sleep is a power win between beacons but it slows — and on a marginal
   // link sometimes defeats — the association itself. Associate awake, then sleep.
   WiFi.setSleep(false);
@@ -2275,8 +2279,10 @@ static void webEnd() {
   gWebUp = false;
 }
 
-static bool portalBegin() {
-  if (gPortalUp) return true;
+// Everything the portal screen displays — network name, key, join QR — is derived
+// from the MAC, so none of it needs the radio. Split out so the screen can be
+// painted BEFORE the AP exists; see portalStartRadio() for why that matters.
+static bool portalPrepare() {
   // Hosting an AP is as hard on the rail as joining one — same gate as radioBegin,
   // or setup would brown out on a low cell exactly when a new user first tries it.
   battRead();
@@ -2292,19 +2298,42 @@ static bool portalBegin() {
   snprintf(gApPass, sizeof(gApPass), "onetap%02X%02X",
            (uint8_t)(mac >> 24), (uint8_t)(mac >> 16));
   snprintf(gJoinQr, sizeof(gJoinQr), "WIFI:T:WPA;S:%s;P:%s;;", gApSsid, gApPass);
+  gPortalMsg[0] = 0;
+  return true;
+}
 
+// Bring the AP up. Must be called with the panel IDLE.
+//
+// The two biggest current draws on this board are the e-paper boost converter
+// during a full refresh and the radio during transmit, and they used to overlap:
+// keySetup painted, started the AP, then painted AGAIN to show the QR — a 1.78 s
+// full refresh running on top of a live AP and a full-channel active scan. That
+// is the brownout, confirmed on hardware (prev reset = BROWNOUT, state 12).
+//
+// AP transmit power is also dropped here. The phone scanning the QR is inches
+// away, so 20 dBm buys nothing and costs the peak current that tips the rail
+// over. radioBegin() restores full power for station mode, where the link is
+// genuinely marginal (-96 dBm has been seen in telemetry) and range matters.
+static void portalStartRadio() {
   WiFi.mode(WIFI_AP_STA);                 // STA half is needed to scan while hosting
+  WiFi.setTxPower(WIFI_POWER_11dBm);      // ~half the TX current of the 20 dBm default
   WiFi.softAP(gApSsid, gApPass);
   delay(300);
   gScanN = WiFi.scanNetworks();
   gDns = new DNSServer();
   gDns->start(DNS_PORT, "*", WiFi.softAPIP());   // hijack all DNS -> captive portal
   webBegin(/*captive=*/ true);
-  gPortalUp = true;
   gRadioUp = true; gBattStale = true;     // radio is live: ADC2 is off-limits
   gRadioSince = millis();
   gPortalStart = millis();
-  gPortalMsg[0] = 0;
+}
+
+// Combined form, for callers that are not driving their own repaint.
+static bool portalBegin() {
+  if (gPortalUp) return true;
+  if (!portalPrepare()) return false;
+  gPortalUp = true;
+  portalStartRadio();
   return true;
 }
 static void portalEnd() {
@@ -3951,9 +3980,20 @@ static void keyClock(int idx, bool) {
 static void keySetup(int idx, bool) {
   if (idx == B_HOME) { portalEnd(); openMenu(MENU_TOOLS); return; }
   if (!gPortalUp && idx == B_RIGHT) {
-    renderUI();                                     // paint before the radio comes up
-    portalBegin();
-    renderUI();
+    // Order matters, and it used to be wrong. This was:
+    //     renderUI(); portalBegin(); renderUI();
+    // The first refresh repainted the identical pre-flight screen — gPortalUp
+    // was still false, so drawSetup drew exactly what was already on the glass —
+    // burning 1.78 s of boost-converter current for no visual change, right
+    // before the radio came up. The second then ran a full refresh ON TOP of a
+    // live AP and a full-channel scan. That overlap browned the board out.
+    //
+    // Now: decide, paint the finished portal screen with the radio still off,
+    // and only then transmit. One refresh instead of two, and no overlap at all.
+    if (!portalPrepare()) { renderUI(); return; }   // low battery: show why
+    gPortalUp = true;                               // so drawSetup paints the QR view
+    renderUI();                                     // panel is idle when this runs
+    portalStartRadio();                             // ...and idle when this does
   }
 }
 static void keyNet(int idx, bool) {
