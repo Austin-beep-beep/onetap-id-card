@@ -174,7 +174,7 @@ static const char* gResetReason = "?";
 // The image also has to *contain* FW_VERSION as a literal for
 // scripts/publish-firmware.mjs to check, which is what catches the classic
 // mistake of bumping the number and publishing yesterday's binary.
-#define FW_SEMVER  "1.5.2"
+#define FW_SEMVER  "1.5.3"
 #define FW_VERSION "Labs Id v" FW_SEMVER
 
 // Identity is RUNTIME now, not compile-time. Once the badge is paired it pulls
@@ -2533,6 +2533,10 @@ static void drawCenteredInBox(const char* s, const GFXfont* f, int bx, int by, i
   display.setCursor(bx + (bw - (int)w) / 2 - x1, by + (bh - (int)h) / 2 - y1);
   display.print(s);
 }
+// fwd: defined with the prose-drawing helpers below; the ID card needs it to
+// wrap long job titles onto a second line.
+static void drawWrapped(const char*, const GFXfont*, int, int, int, int, int);
+
 static void drawIdCard() {
   int W = display.width(), H = display.height();
   // ---- header bar: brand (left) + battery (right) ----
@@ -2555,10 +2559,22 @@ static void drawIdCard() {
   // All three come from the paired profile, so all three are arbitrary length.
   // fitName drops to the smallest font it has and then gives up — a long enough
   // name still ran off the right edge — so the ellipsis is the backstop.
-  textAtFit(gCardName,  fitName(gCardName, idW), x0, 52,  idW);
-  textAtFit(gCardTitle, F_BODY,                  x0, 74,  idW);
-  display.drawFastHLine(x0, 86, idW, GxEPD_BLACK);
-  textAtFit(gCardId,    F_BODY,                  x0, 110, idW);
+  textAtFit(gCardName, fitName(gCardName, idW), x0, 52, idW);
+
+  // The title is the field that actually overruns in practice. Measured against
+  // this 162 px column: "Founder, Head of Software" is 256 px at F_BODY and
+  // still 230 px at F_BOLD8, the smallest face on the badge — so shrinking the
+  // font cannot fix it on its own, it only buys ~10%. Smaller face AND a second
+  // line is what makes real job titles fit instead of being cut off mid-word.
+  //
+  // Two lines of F_BOLD8 carry ~324 px, which covers the 39-character ceiling
+  // the server enforces on this field. Titles that already fit stay on one line,
+  // sitting where they always did.
+  const bool twoLine = (int)textW(gCardTitle, F_BOLD8) > idW;
+  drawWrapped(gCardTitle, F_BOLD8, x0, twoLine ? 66 : 76, idW, 15, 2);
+
+  display.drawFastHLine(x0, 90, idW, GxEPD_BLACK);
+  textAtFit(gCardId, F_BODY, x0, 110, idW);
 }
 static void drawBanner() {
   drawCentered("Onetap", F_BANNER, 58);
@@ -3441,7 +3457,10 @@ static void drawWrapped(const char* s, const GFXfont* f, int x, int y,
     char cand[64];
     snprintf(cand, sizeof(cand), "%.*s%s%.*s", li, line, li ? " " : "", wlen, p);
     if ((int)textW(cand, f) > maxW && li) {           // commit and start a new line
-      textAt(line, f, x, y + lines * lineH, GxEPD_BLACK);
+      // textAtFit, not textAt: a single word wider than the column has no space
+      // to break at, so it would otherwise be drawn straight past the edge —
+      // nothing in GFX clips. This is the whole bug class on a 250 px panel.
+      textAtFit(line, f, x, y + lines * lineH, maxW);
       lines++; li = 0;
       snprintf(line, sizeof(line), "%.*s", wlen, p);
       li = (int)strlen(line);
@@ -3452,7 +3471,7 @@ static void drawWrapped(const char* s, const GFXfont* f, int x, int y,
     p += wlen;
     while (*p == ' ') p++;
   }
-  if (li && lines < maxLines) textAt(line, f, x, y + lines * lineH, GxEPD_BLACK);
+  if (li && lines < maxLines) textAtFit(line, f, x, y + lines * lineH, maxW);
 }
 
 // ---- sync progress screen ---------------------------------------------------
