@@ -174,7 +174,7 @@ static const char* gResetReason = "?";
 // The image also has to *contain* FW_VERSION as a literal for
 // scripts/publish-firmware.mjs to check, which is what catches the classic
 // mistake of bumping the number and publishing yesterday's binary.
-#define FW_SEMVER  "1.5.1"
+#define FW_SEMVER  "1.5.2"
 #define FW_VERSION "Labs Id v" FW_SEMVER
 
 // Identity is RUNTIME now, not compile-time. Once the badge is paired it pulls
@@ -263,7 +263,7 @@ static const int FULL_EVERY = 4;     // de-ghost this often during partial runs
 // Menu/list refresh style. Full is crisp but ~1.7 s per keypress; partial redraws
 // only the rows band (~0.4 s). Exposed in Settings (Phase 2) so it can be A/B'd
 // on real hardware rather than argued about.
-static bool gMenuFullRefresh = true;
+static bool gMenuFullRefresh = false;   // mirrors sMenuFull; see its default below
 
 // Good Display's own example warns, in bold: "Please make sure that EPD enters
 // sleep mode when refresh is completed ... Otherwise, this may result in a reduced
@@ -285,6 +285,32 @@ static void panelIdle()  { if (gPanelReady) display.powerOff(); }
 static void panelSleep() { if (gPanelReady) { display.hibernate(); gPanelReady = false; } gNeedFull = true; }
 
 static void drawCurrent();            // fwd: renders active screen from globals
+static bool radioBusy();              // fwd: defined with the radio globals below
+
+// Is a FULL refresh required right now?
+//
+// Two of these conditions are non-negotiable and one is cosmetic, and the
+// difference is the whole point of this function. !gPanelReady and gNeedFull
+// mean there is no valid partial base, so a full refresh MUST happen — the
+// alternative is compositing onto garbage. The FULL_EVERY de-ghost is only
+// cosmetic, so it is the one that can wait.
+//
+// And it has to wait while the radio is up. The e-paper boost converter and the
+// radio's transmit peak are the two largest loads on this board and the rail
+// cannot carry both — that overlap is a confirmed BROWNOUT, captured on hardware
+// during Wi-Fi Setup. Deferring costs nothing: the de-ghost fires on the first
+// repaint after the radio drops.
+//
+// This lives here, below every caller, because the rule was previously enforced
+// by hand-counting partial refreshes at each call site against a shared global
+// (see syncStep's "a sync spends 3" comment). That arithmetic had already
+// silently failed: otaInstall's 100% progress callback landed on the 5th partial
+// with FULL_EVERY at 4, firing a 1.78 s full refresh mid-download with TLS still
+// streaming.
+static bool fullRefreshNeeded() {
+  if (!gPanelReady || gNeedFull) return true;
+  return gPartialSince >= FULL_EVERY && !radioBusy();
+}
 
 // FULL refresh: pages, menus, tools, and every state entry. Clears ghosting and
 // leaves a clean base for any partials that follow.
@@ -301,7 +327,7 @@ static void renderUI() {
 // FAST partial, whole screen: in-game moves. No flashing, small current spike.
 // Auto-promotes to a full refresh when there is no valid base or ghosting is due.
 static void renderGame() {
-  if (!gPanelReady || gNeedFull || gPartialSince >= FULL_EVERY) { renderUI(); return; }
+  if (fullRefreshNeeded()) { renderUI(); return; }
   display.setRotation(3);
   display.setTextWrap(false);
   display.setPartialWindow(0, 0, display.width(), display.height());
@@ -316,7 +342,7 @@ static void renderGame() {
 // to multiples of 8 — so snap here too, or what commits to glass won't match what
 // was drawn.
 static void renderRegion(int16_t x, int16_t y, int16_t w, int16_t h) {
-  if (!gPanelReady || gNeedFull || gPartialSince >= FULL_EVERY) { renderUI(); return; }
+  if (fullRefreshNeeded()) { renderUI(); return; }
   int16_t y0 = y & ~7;
   int16_t y1 = (int16_t)((y + h + 7) & ~7);
   display.setRotation(3);
@@ -2169,6 +2195,11 @@ static DNSServer*        gDns = nullptr;
 static HTTPUpdateServer* gUpd = nullptr;
 static bool gPortalUp   = false;      // SoftAP + captive portal running
 static bool gWebUp      = false;      // web server running (portal OR station mode)
+
+// Is the radio drawing power right now? Station mode and hosting the setup AP
+// are equally hard on the rail, so both count. Consumed by fullRefreshNeeded()
+// far above, which is why it is declared there and defined here.
+static bool radioBusy() { return gRadioUp || gPortalUp; }
 static char gApSsid[24] = "";
 static char gApPass[16] = "";
 static char gJoinQr[96] = "";         // WIFI: URI encoded into the on-screen QR
@@ -2328,14 +2359,6 @@ static void portalStartRadio() {
   gPortalStart = millis();
 }
 
-// Combined form, for callers that are not driving their own repaint.
-static bool portalBegin() {
-  if (gPortalUp) return true;
-  if (!portalPrepare()) return false;
-  gPortalUp = true;
-  portalStartRadio();
-  return true;
-}
 static void portalEnd() {
   if (!gPortalUp) return;
   webEnd();
@@ -2421,7 +2444,13 @@ static int16_t sSndUi = 0, sSndGame = 1, sSndAlarm = 1;
 static int16_t sSleepIdx  = 2;     // -> SLEEP_MS  (30 s)
 static int16_t sSleepMode = SLP_DEEP;
 static int16_t sWakeSrc   = 0;     // 0 = EN only, 1 = HOME or EN
-static int16_t sMenuFull = 1;      // 1 = full refresh on menu moves
+// 0 = partial (~0.46 s), 1 = full (~1.78 s). Defaults to PARTIAL: this is the
+// most frequently executed refresh in the firmware — every UP/DOWN in every menu
+// and list goes through it, and you must cross a menu to reach anything at all.
+// Defaulting to full spent ~1.3 s of extra boost-converter current on every
+// keypress, on a 50 mAh cell. FULL_EVERY still de-ghosts periodically, so the
+// panel stays clean; set this to Full in Settings if the ghosting ever bothers.
+static int16_t sMenuFull = 0;
 static int16_t sFullSpeed = 2;     // -> GxEPD2_213_OneTap::FullMode (default Fastest)
 static int16_t sLifeGens = 1;      // -> LIFEGEN_N
 
@@ -2539,6 +2568,19 @@ static void drawAuth() {
   drawCentered("Onetap Labs",   F_NAME12, 52);
   drawCentered("INTERNAL AUTH", F_BODY,   84);
 }
+// Track plus proportional thumb on the right edge. Shared by the list chrome and
+// the project list: same scrollbar, different row counts, and the geometry was
+// previously written out twice. Returns without drawing when everything fits,
+// so callers don't repeat that test either.
+static void drawScrollbar(int rows, int n, int top) {
+  if (n <= rows) return;
+  const int tx = display.width() - 7, ty = 26, th = 92;
+  display.drawRect(tx, ty, 5, th, GxEPD_BLACK);
+  int thumbH = th * rows / n; if (thumbH < 8) thumbH = 8;
+  int thumbY = ty + (th - thumbH) * top / (n - rows);
+  display.fillRect(tx + 1, thumbY + 1, 3, thumbH - 2, GxEPD_BLACK);
+}
+
 // Shared list chrome: header bar, up to LIST_ROWS rows, selection bar, scrollbar.
 // The hint is RIGHT-ALIGNED off its measured width — the old code used a magic
 // x = W-118 offset that was narrower than the string, which is why "=open" was
@@ -2596,13 +2638,7 @@ static void drawListCb(const char* title, const ListView& v, const char* hint,
            F_BODY, LIST_LABEL_X, y, ink);
     y += LIST_DY;
   }
-  if (scroll) {                                  // track + proportional thumb
-    int tx = W - 7, ty = 26, th = 92;
-    display.drawRect(tx, ty, 5, th, GxEPD_BLACK);
-    int thumbH = th * LIST_ROWS / v.n; if (thumbH < 8) thumbH = 8;
-    int thumbY = ty + (th - thumbH) * v.top / (v.n - LIST_ROWS);
-    display.fillRect(tx + 1, thumbY + 1, 3, thumbH - 2, GxEPD_BLACK);
-  }
+  drawScrollbar(LIST_ROWS, v.n, v.top);
 }
 // Plain string-array list. gListItems is the bridge to the callback form; safe
 // because drawing is single-threaded and synchronous.
@@ -3346,13 +3382,7 @@ static void drawPipeline() {
     drawProjectRow(gPipe.p[i], PROJ_Y0 + r * PROJ_DY, i == gPipeView.sel);
   }
 
-  if (gPipe.np > PROJ_ROWS) {                    // track + proportional thumb
-    int tx = W - 7, ty = 26, th = 92;
-    display.drawRect(tx, ty, 5, th, GxEPD_BLACK);
-    int thumbH = th * PROJ_ROWS / gPipe.np; if (thumbH < 8) thumbH = 8;
-    int thumbY = ty + (th - thumbH) * gPipeView.top / (gPipe.np - PROJ_ROWS);
-    display.fillRect(tx + 1, thumbY + 1, 3, thumbH - 2, GxEPD_BLACK);
-  }
+  drawScrollbar(PROJ_ROWS, gPipe.np, gPipeView.top);
 }
 
 // One project's open tasks. Title-only rows — the project is already named in
@@ -3705,17 +3735,17 @@ static void gotoPage(int p) {
 static void openMenu(MenuId id = MENU_ROOT) { gMenuId = id; gotoState(ST_MENU); }
 // Moving the selection: full is crisp but ~1.7 s; partial repaints only the rows
 // band (~0.4 s). Toggleable so this can be judged on the hardware.
-static void renderMenuMove() {
+//
+// One function, two row geometries — the menus use the shared list chrome, the
+// project list has its own taller rows. Keeping the full-vs-partial decision in
+// a single place stops the policy drifting between them; it governs a 1.78 s
+// boost-converter refresh on the two screens people scroll most.
+static void renderRowsMove(int16_t y, int16_t h) {
   if (gMenuFullRefresh) renderUI();
-  else renderRegion(0, LIST_Y0 - 16, display.width(), LIST_ROWS * LIST_DY + 4);
+  else renderRegion(0, y, display.width(), h);
 }
-// Same idea for the project list, which does not use the shared list chrome and
-// so does not sit in the same band. Without this, every row move on the one
-// screen people scroll most cost a full 1.7 s refresh.
-static void renderProjMove() {
-  if (gMenuFullRefresh) renderUI();
-  else renderRegion(0, PROJ_Y0 - 6, display.width(), PROJ_ROWS * PROJ_DY + 6);
-}
+static void renderMenuMove() { renderRowsMove(LIST_Y0 - 16, LIST_ROWS * LIST_DY + 4); }
+static void renderProjMove() { renderRowsMove(PROJ_Y0 - 6, PROJ_ROWS * PROJ_DY + 6); }
 // Scroll `v` so that its current selection is inside the visible window.
 // listMove does this as it moves; the task pager sets .sel directly and would
 // otherwise leave the selection scrolled off the list it returns to.
@@ -3955,14 +3985,18 @@ static void otaArm() {
   if (!gRadioUp || gOtaArmed) return;
   ArduinoOTA.setHostname(OTA_HOST);
   if (strlen(OTA_PASS)) ArduinoOTA.setPassword(OTA_PASS);
-  ArduinoOTA.onStart([]() { gOtaPct = 0; renderUI(); });
+  // renderGame(), not renderUI(): every one of these fires with the radio up and
+  // an upload in flight, which is exactly when a 1.78 s full refresh cannot be
+  // afforded. The whole-screen partial costs ~0.46 s, and fullRefreshNeeded()
+  // holds the periodic de-ghost back until the transfer is over.
+  ArduinoOTA.onStart([]() { gOtaPct = 0; renderGame(); });
   ArduinoOTA.onProgress([](unsigned int c, unsigned int t) {
     int p = t ? (int)((uint64_t)c * 100 / t) : 0;
-    if (p != gOtaPct && p % 10 == 0) { gOtaPct = p; renderUI(); }   // repaint per 10%
+    if (p != gOtaPct && p % 10 == 0) { gOtaPct = p; renderGame(); }   // repaint per 10%
     else gOtaPct = p;
   });
-  ArduinoOTA.onEnd([]() { gOtaPct = 100; renderUI(); });
-  ArduinoOTA.onError([](ota_error_t) { gOtaPct = -1; snprintf(gNetMsg, sizeof(gNetMsg), "OTA failed"); renderUI(); });
+  ArduinoOTA.onEnd([]() { gOtaPct = 100; renderGame(); });
+  ArduinoOTA.onError([](ota_error_t) { gOtaPct = -1; snprintf(gNetMsg, sizeof(gNetMsg), "OTA failed"); renderGame(); });
   ArduinoOTA.begin();
   gOtaArmed = true;
   snprintf(gNetMsg, sizeof(gNetMsg), "%s : %s", OTA_HOST, WiFi.localIP().toString().c_str());
@@ -4008,8 +4042,11 @@ static void keyNet(int idx, bool) {
     if (gRadioUp) { radioEnd(); renderUI(); }
     else { snprintf(gNetMsg, sizeof(gNetMsg), "Connecting..."); renderUI();
            radioBegin(); renderUI(); }
-  } else if (idx == B_UP)   { if (gRadioUp) { ntpSync(); renderUI(); } }
-  else if   (idx == B_LEFT) { if (gRadioUp) { otaArm();  renderUI(); } }  // CLI/espota path
+  // Both of these repaint with the radio still associated, so they take the
+  // partial. The RIGHT branch above keeps renderUI(): it either just dropped the
+  // radio, or is about to bring it up and wants a clean base first.
+  } else if (idx == B_UP)   { if (gRadioUp) { ntpSync(); renderGame(); } }
+  else if   (idx == B_LEFT) { if (gRadioUp) { otaArm();  renderGame(); } }  // CLI/espota path
 }
 
 // ---- pipeline ---------------------------------------------------------------
@@ -4129,8 +4166,11 @@ static void keyTask(int idx, bool) {
   if      (idx == B_HOME || idx == B_LEFT) gotoState(ST_PROJECT);
   // UP/DOWN page through the project's tasks without going back to the list,
   // which is the natural thing to do once you are reading them.
-  else if (idx == B_UP)   { if (gPipeSel > 0)              { gPipeSel--; gProjView.sel = (int8_t)gPipeSel; listReveal(gProjView); renderUI(); } }
-  else if (idx == B_DOWN) { if (gPipeSel + 1 < gProjTaskN) { gPipeSel++; gProjView.sel = (int8_t)gPipeSel; listReveal(gProjView); renderUI(); } }
+  // renderGame(), matching every other whole-screen navigation in the firmware.
+  // Paging through a project's tasks is the same shape as the sync and game
+  // screens, and it was the only one paying for a full refresh per keypress.
+  else if (idx == B_UP)   { if (gPipeSel > 0)              { gPipeSel--; gProjView.sel = (int8_t)gPipeSel; listReveal(gProjView); renderGame(); } }
+  else if (idx == B_DOWN) { if (gPipeSel + 1 < gProjTaskN) { gPipeSel++; gProjView.sel = (int8_t)gPipeSel; listReveal(gProjView); renderGame(); } }
 }
 
 // ---- pairing ----------------------------------------------------------------
@@ -4449,11 +4489,16 @@ static void leaveState() {
 // update flow) a second radio session would fight the one already running —
 // badgeSync() calls radioBegin()/radioEnd() and would tear theirs down.
 static bool syncAllowedHere() {
-  if (SCREENS[gState].flags & SF_GAME) return false;
-  switch (gState) {
-    case ST_SETUP: case ST_NET: case ST_PAIR: case ST_SYNC: case ST_FWUP: return false;
-    default: return true;
-  }
+  // SF_NO_SLEEP already marks exactly the screens that own the radio — the setup
+  // portal, Wi-Fi/OTA, pairing and the update flow — because holding a radio is
+  // precisely why they must not sleep. Reading the flag instead of re-listing
+  // those states means a screen added later is handled the moment it is tagged,
+  // rather than needing two lists kept in agreement by memory. SF_GAME screens
+  // are excluded because LEFT is a move there.
+  if (SCREENS[gState].flags & (SF_GAME | SF_NO_SLEEP)) return false;
+  // ST_SYNC carries no flag of its own (its sync is synchronous, so loop() never
+  // reaches the sleep check while it is up) but must still refuse re-entry.
+  return gState != ST_SYNC;
 }
 
 // The two global gestures. Both are long presses, because both are things you
@@ -4684,7 +4729,10 @@ static void serviceRadio() {
   // Mirror a save made from the phone onto the badge, so the user gets confirmation
   // on the device rather than only in the browser.
   static bool msgShown = false;
-  if (gPortalUp && gPortalMsg[0] && !msgShown) { msgShown = true; if (gState == ST_SETUP) renderUI(); }
+  // renderGame(): the AP is still up here (portalEnd() has not run), so this is
+  // the same panel-vs-radio overlap the setup flow was fixed for, just reached
+  // from the phone rather than a button press.
+  if (gPortalUp && gPortalMsg[0] && !msgShown) { msgShown = true; if (gState == ST_SETUP) renderGame(); }
   if (!gPortalUp) msgShown = false;
 
   if (gPortalUp) {
@@ -4766,7 +4814,10 @@ void loop() {
     cardTick = millis();
     if (gPct != gPctPainted || gCharging != gChgPainted) {
       gPctPainted = gPct; gChgPainted = gCharging;
-      renderUI();
+      // Only the battery glyph changed, and drawIdCard puts it inside the 22 px
+      // header band — so repaint that band, not the whole panel. A full refresh
+      // here was 1.78 s to move a few pixels.
+      renderRegion(0, 0, display.width(), 22);
     }
   }
   // Per Good Display: don't leave the panel out of sleep mode indefinitely. Once
