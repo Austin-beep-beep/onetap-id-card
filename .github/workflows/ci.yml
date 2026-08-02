@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  # ── 1. Host-side parser tests ────────────────────────────────────────────
+  # Extracts pipeParse / fitEllipsis / dueLabel verbatim from main.cpp,
+  # compiles with UBSan, and runs every fixture in test/host/.
+  # A silent wire-parse regression can't reach a badge this way.
+  host-tests:
+    name: Parser harness (UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate harness from main.cpp
+        run: python3 test/host/mkharness.py /tmp/harness.cpp
+
+      - name: Compile with UBSan
+        run: |
+          c++ -std=c++17 -O1 -g \
+              -fsanitize=undefined \
+              -fno-sanitize-recover=all \
+              -o /tmp/harness /tmp/harness.cpp
+
+      - name: Run
+        run: /tmp/harness
+
+  # ── 2. Text-fit checker ──────────────────────────────────────────────────
+  # Parses real GFXglyph advance widths from include/fonts/ and verifies
+  # every literal string in main.cpp fits the 250 px panel.
+  # Found 12 overflows on its first run — this keeps them from coming back.
+  measure:
+    name: Text fits 250 px panel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run measure.py
+        run: python3 test/host/measure.py
+
+  # ── 3. Firmware build ────────────────────────────────────────────────────
+  # Compiles the full firmware with PlatformIO to catch any include/link
+  # errors that only show up on the real target toolchain.
+  build:
+    name: Firmware build (esp32s3_n4r8)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            .pio
+          key: pio-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Build
+        run: pio run -e esp32s3_n4r8
+
+      # Upload the .bin so every successful CI run produces a flashable artifact.
+      # Grab it from the Actions tab → run → Artifacts.
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ github.sha }}
+          path: .pio/build/esp32s3_n4r8/firmware.bin
+          retention-days: 30
