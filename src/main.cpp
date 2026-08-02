@@ -3133,50 +3133,50 @@ static int sokoLvl = 0;
 static uint8_t sokoMap[64]; // dynamic layer only
 static int sokoPx, sokoPy;
 static const char* sokoLevels[] = {
-  // L1: Intro to Squares and Circles
+  // L1: Intro
   "        "
   " ###### "
-  " # .  # "
-  " # $  # "
-  " # @  # "
-  " # O  # "
-  " # o  # "
-  " ###### ",
-  // L2: Diamonds
-  "        "
-  " ###### "
-  " #.  d# "
-  " #$  D# "
+  " #. $ # "
+  " #o O # "
+  " #d D # "
   " # @  # "
   " ###### "
+  "        ",
+  // L2: Corridor
+  "        "
+  "  ####  "
+  "  # .#  "
+  "  #  #  "
+  "  #$ #  "
+  "  #@ #  "
+  "  ####  "
+  "        ",
+  // L3: Wrap around
+  "        "
+  " #####  "
+  " # @ #  "
+  " # $ #  "
+  " #.  #  "
+  " #####  "
   "        "
   "        ",
-  // L3: Blocked path
+  // L4: Double Push
   "        "
   " ###### "
-  " #. d # "
-  " # $  # "
-  " # D@ # "
-  " ###### "
-  "        "
-  "        ",
-  // L4: Shuffle
-  "        "
-  " ###### "
-  " #.  o# "
-  " #$ O # "
-  " #@   # "
+  " #.o  # "
+  " # $O # "
+  " # @  # "
   " ###### "
   "        "
   "        ",
   // L5: Tricky
   "        "
   " ###### "
-  " # .  # "
-  " # $d # "
-  " #  D # "
-  " # @  # "
+  " #. d # "
+  " # $D # "
+  " #  @ # "
   " ###### "
+  "        "
   "        "
 };
 
@@ -3218,33 +3218,33 @@ static void drawSokoban() {
       else if (s == 'd') { if (d != 'D') won = false; }
       
       // Draw static
-      if (s == '#') display.fillRect(px, py, 11, 11, GxEPD_BLACK);
-      else if (s == '.') display.drawRect(px+3, py+3, 5, 5, GxEPD_BLACK);
-      else if (s == 'o') display.drawCircle(px+5, py+5, 3, GxEPD_BLACK);
+      if (s == '#') display.fillRect(px, py, 12, 12, GxEPD_BLACK);
+      else if (s == '.') display.drawRect(px+4, py+4, 4, 4, GxEPD_BLACK);
+      else if (s == 'o') display.drawCircle(px+6, py+6, 3, GxEPD_BLACK);
       else if (s == 'd') {
-        display.drawLine(px+5, py+1, px+9, py+5, GxEPD_BLACK);
-        display.drawLine(px+9, py+5, px+5, py+9, GxEPD_BLACK);
-        display.drawLine(px+5, py+9, px+1, py+5, GxEPD_BLACK);
-        display.drawLine(px+1, py+5, px+5, py+1, GxEPD_BLACK);
+        display.drawLine(px+6, py+2, px+10, py+6, GxEPD_BLACK);
+        display.drawLine(px+10, py+6, px+6, py+10, GxEPD_BLACK);
+        display.drawLine(px+6, py+10, px+2, py+6, GxEPD_BLACK);
+        display.drawLine(px+2, py+6, px+6, py+2, GxEPD_BLACK);
       }
       
       // Draw dynamic
       if (d == '$') {
-        display.fillRect(px+2, py+2, 7, 7, GxEPD_BLACK);
-        if (s == '.') display.fillRect(px+4, py+4, 3, 3, GxEPD_WHITE);
+        display.fillRect(px+2, py+2, 8, 8, GxEPD_BLACK);
+        if (s == '.') display.fillRect(px+4, py+4, 4, 4, GxEPD_WHITE);
       } else if (d == 'O') {
-        display.fillCircle(px+5, py+5, 4, GxEPD_BLACK);
-        if (s == 'o') display.fillCircle(px+5, py+5, 2, GxEPD_WHITE);
+        display.fillCircle(px+6, py+6, 4, GxEPD_BLACK);
+        if (s == 'o') display.fillCircle(px+6, py+6, 2, GxEPD_WHITE);
       } else if (d == 'D') {
-        display.fillTriangle(px+5, py+1, px+1, py+5, px+9, py+5, GxEPD_BLACK);
-        display.fillTriangle(px+1, py+5, px+5, py+9, px+9, py+5, GxEPD_BLACK);
+        display.fillTriangle(px+6, py+2, px+2, py+6, px+10, py+6, GxEPD_BLACK);
+        display.fillTriangle(px+2, py+6, px+6, py+10, px+10, py+6, GxEPD_BLACK);
         if (s == 'd') {
-          display.fillTriangle(px+5, py+3, px+3, py+5, px+7, py+5, GxEPD_WHITE);
-          display.fillTriangle(px+3, py+5, px+5, py+7, px+7, py+5, GxEPD_WHITE);
+          display.fillTriangle(px+6, py+4, px+4, py+6, px+8, py+6, GxEPD_WHITE);
+          display.fillTriangle(px+4, py+6, px+6, py+8, px+8, py+6, GxEPD_WHITE);
         }
       } else if (d == '@') {
-        display.fillRect(px+4, py+2, 3, 7, GxEPD_BLACK);
-        display.fillRect(px+2, py+4, 7, 3, GxEPD_BLACK);
+        display.fillRect(px+5, py+2, 2, 8, GxEPD_BLACK);
+        display.fillRect(px+2, py+5, 8, 2, GxEPD_BLACK);
       }
     }
   }
