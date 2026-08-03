@@ -174,7 +174,7 @@ static const char* gResetReason = "?";
 // The image also has to *contain* FW_VERSION as a literal for
 // scripts/publish-firmware.mjs to check, which is what catches the classic
 // mistake of bumping the number and publishing yesterday's binary.
-#define FW_SEMVER  "1.5.3"
+#define FW_SEMVER  "1.5.4"
 #define FW_VERSION "Labs Id v" FW_SEMVER
 
 // Identity is RUNTIME now, not compile-time. Once the badge is paired it pulls
@@ -2451,7 +2451,20 @@ static int16_t sWakeSrc   = 0;     // 0 = EN only, 1 = HOME or EN
 // keypress, on a 50 mAh cell. FULL_EVERY still de-ghosts periodically, so the
 // panel stays clean; set this to Full in Settings if the ghosting ever bothers.
 static int16_t sMenuFull = 0;
-static int16_t sFullSpeed = 2;     // -> GxEPD2_213_OneTap::FullMode (default Fastest)
+// -> GxEPD2_213_OneTap::FullMode. Defaults to NORMAL (0), the full OTP waveform.
+//
+// The two fast modes work by writing a FAKE temperature into register 0x1A (90 C
+// for Fastest, 100 C for Fast) so the SSD1680 picks a shorter waveform — ~1.0 s
+// against Normal's ~2.6 s. The panel is not actually that hot, so the shortened
+// waveform does not fully drive the particles: blacks come up grey and whites do
+// not clear, which reads as banding across the display.
+//
+// Whether a given panel tolerates that lie varies by lot. It held on earlier
+// boards and failed visibly on a newly assembled one, and a badge that renders
+// dirty is worse than a badge that takes another 1.6 s to render. Correctness is
+// the better default; Fast and Fastest stay available in Settings for anyone who
+// wants the speed back on a panel that handles them.
+static int16_t sFullSpeed = 0;
 static int16_t sLifeGens = 1;      // -> LIFEGEN_N
 
 static const SettingDef SETTINGS[] = {
