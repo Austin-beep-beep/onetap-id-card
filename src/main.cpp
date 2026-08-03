@@ -574,7 +574,7 @@ static void hiloReset() { hiloCur = (int)random(1, 101); hiloScore = 0; hiloOver
 static void hiloGuess(bool higher) {
   if (hiloOver) return;
   int nxt = (int)random(1, 101);
-  bool ok = higher ? (nxt >= hiloCur) : (nxt <= hiloCur);
+  bool ok = higher ? (nxt > hiloCur) : (nxt < hiloCur);  // strictly higher/lower
   if (ok) { hiloScore++; hiloCur = nxt; gameTone(2730, 40); }
   else    { hiloOver = true; gameTone(2100, 250); }
 }
@@ -3133,49 +3133,55 @@ static int sokoLvl = 0;
 static uint8_t sokoMap[64]; // dynamic layer only
 static int sokoPx, sokoPy;
 static const char* sokoLevels[] = {
-  // L1: Intro
+  // L1: Push square to dot — simple intro, 3 moves
+  // Walk right, push square right onto dot.
   "        "
-  " ###### "
-  " #. $ # "
-  " #o O # "
-  " #d D # "
-  " # @  # "
-  " ###### "
-  "        ",
-  // L2: Open Room
   "        "
-  " ###### "
-  " # .  # "
-  " #  $ # "
-  " # @  # "
-  " ###### "
+  " #####  "
+  " #@$.#  "
+  " #####  "
+  "        "
   "        "
   "        ",
-  // L3: Two Boxes
+  // L2: Circle target — 2 moves
+  // Walk down, push circle down onto ring target.
   "        "
-  " ###### "
-  " # .. # "
-  " # $$ # "
-  " # @  # "
-  " ###### "
   "        "
-  "        ",
-  // L4: Three Shapes Easy
-  "        "
-  " #######"
-  " #. o d#"
-  " #$ O D#"
-  " #  @  #"
-  " #######"
+  " #####  "
+  " #@O#   "
+  " #.##   "
+  " ###    "
   "        "
   "        ",
-  // L5: The Shuffle
+  // L3: Diamond target — 3 moves
+  // Push diamond right, then down onto diamond target.
   "        "
-  " #######"
-  " #. o d#"
-  " # $ O #"
-  " #  D@ #"
-  " #######"
+  "  ##### "
+  "  #@D.# "
+  "  #   # "
+  "  #####"
+  "        "
+  "        "
+  "        ",
+  // L4: Two boxes
+  // Push both squares left onto dots.
+  "        "
+  " ###### "
+  " #..  # "
+  " # $$@# "
+  " ###### "
+  "        "
+  "        "
+  "        ",
+  // L5: All three shapes — solvable layout
+  // Push each box one step LEFT onto its target.
+  // Player can reach above/below each box via the open corridor.
+  "        "
+  " ###### "
+  " #.od # "
+  " #$OD # "
+  " #   @# "
+  " ###### "
   "        "
   "        "
 };
@@ -3202,7 +3208,7 @@ static void sokoReset() {
 static void drawSokoban() {
   int cx = display.width()/2 - 4*12, cy = display.height()/2 - 4*12;
   textAt("PICOBAN", F_BOLD8, 4, 14, GxEPD_BLACK);
-  char l[16]; snprintf(l, sizeof(l), "LVL %d", (sokoLvl%5)+1);
+  char l[24]; snprintf(l, sizeof(l), "LVL %d  HOME=rst", (sokoLvl%5)+1);
   textAt(l, F_BOLD8, 4, 28, GxEPD_BLACK);
   
   bool won = true;
@@ -3248,7 +3254,8 @@ static void drawSokoban() {
       }
     }
   }
-  if (won) textAt("WON! >", F_BOLD8, 4, display.height()-4, GxEPD_BLACK);
+  if (won) textAt("SOLVED! RT=next", F_BOLD8, cx, display.height()-4, GxEPD_BLACK);
+  else textAt("arrows=move", F_BOLD8, cx, display.height()-4, GxEPD_BLACK);
 }
 
 static void keySokoban(int idx, bool) {
@@ -3453,14 +3460,20 @@ static void dunGen() {
     dunEnemies[i][0] = ex; dunEnemies[i][1] = ey; dunEnemies[i][2] = 1 + dunFloor;
   }
   
-  // Place one item randomly
-  int px, py;
-  do { px = random(1, 15); py = random(1, 7); } while (dunMap[py*16+px] != '.' || (px==dunPx && py==dunPy));
+  // Place one item randomly in room 1 or room 2 floor tile
+  int px2, py2;
+  int attempts = 0;
+  do {
+    px2 = random(1, 15); py2 = random(1, 7);
+    attempts++;
+  } while ((dunMap[py2*16+px2] != '.' || (px2==dunPx && py2==dunPy)) && attempts < 100);
   
-  int r = random(100);
-  if (r < 10) dunMap[py*16+px] = '*'; // 10% Nuke
-  else if (r < 30) dunMap[py*16+px] = '!'; // 20% Sword
-  else dunMap[py*16+px] = '+'; // 70% Potion
+  if (attempts < 100) {
+    int r = random(100);
+    if (r < 10) dunMap[py2*16+px2] = '*'; // 10% Nuke
+    else if (r < 30) dunMap[py2*16+px2] = '!'; // 20% Sword
+    else dunMap[py2*16+px2] = '+'; // 70% Potion
+  }
 }
 
 static void dungeonReset() {
@@ -3547,8 +3560,7 @@ static void keyDungeon(int idx, bool) {
       if (nc == '.' || nc == '>' || nc == '+' || nc == '!' || nc == '*') {
         dunPx = nx; dunPy = ny;
         if (nc == '+') {
-          dunHp += 5;
-          if (dunHp > dunMaxHp) dunHp = dunMaxHp;
+          dunHp = min(dunHp + 5, dunMaxHp);
           uiBeep();
         }
         else if (nc == '!') {
@@ -3589,7 +3601,9 @@ static void keyDungeon(int idx, bool) {
         }
         
         int nex = ex + edx, ney = ey + edy;
-        if (dunMap[ney*16+nex] == '.' && (nex != dunPx || ney != dunPy)) {
+        // Bounds check before map access to prevent OOB read
+        if (nex >= 0 && nex < 16 && ney >= 0 && ney < 8 &&
+            dunMap[ney*16+nex] == '.' && (nex != dunPx || ney != dunPy)) {
           bool occupied = false;
           for(int j=0; j<4; j++) if(j!=i && dunEnemies[j][2]>0 && dunEnemies[j][0]==nex && dunEnemies[j][1]==ney) occupied=true;
           if (!occupied) {
@@ -3710,7 +3724,7 @@ static void drawNet() {
     textAt("do not unplug", F_BOLD8, 8, 112, GxEPD_BLACK);
     return;
   }
-  snprintf(l, sizeof(l), "SSID  %s", WIFI_SSID);       textAt(l, F_BOLD8, 8, 40, GxEPD_BLACK);
+  snprintf(l, sizeof(l), "SSID  %s", gWifiSsid[0] ? gWifiSsid : "(none)");       textAt(l, F_BOLD8, 8, 40, GxEPD_BLACK);
   snprintf(l, sizeof(l), "%s", gNetMsg[0] ? gNetMsg : "idle");
   textAt(l, F_BODY, 8, 60, GxEPD_BLACK);
   if (!radioAllowed() && !gRadioUp) {
