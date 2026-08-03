@@ -174,7 +174,7 @@ static const char* gResetReason = "?";
 // The image also has to *contain* FW_VERSION as a literal for
 // scripts/publish-firmware.mjs to check, which is what catches the classic
 // mistake of bumping the number and publishing yesterday's binary.
-#define FW_SEMVER  "1.5.4"
+#define FW_SEMVER  "1.5.5"
 #define FW_VERSION "Labs Id v" FW_SEMVER
 
 // Identity is RUNTIME now, not compile-time. Once the badge is paired it pulls
@@ -2451,20 +2451,24 @@ static int16_t sWakeSrc   = 0;     // 0 = EN only, 1 = HOME or EN
 // keypress, on a 50 mAh cell. FULL_EVERY still de-ghosts periodically, so the
 // panel stays clean; set this to Full in Settings if the ghosting ever bothers.
 static int16_t sMenuFull = 0;
-// -> GxEPD2_213_OneTap::FullMode. Defaults to NORMAL (0), the full OTP waveform.
+// -> GxEPD2_213_OneTap::FullMode. Defaults to FASTEST (2).
 //
-// The two fast modes work by writing a FAKE temperature into register 0x1A (90 C
-// for Fastest, 100 C for Fast) so the SSD1680 picks a shorter waveform — ~1.0 s
-// against Normal's ~2.6 s. The panel is not actually that hot, so the shortened
-// waveform does not fully drive the particles: blacks come up grey and whites do
-// not clear, which reads as banding across the display.
+// The fast modes write a FAKE temperature into register 0x1A (90 C for Fastest,
+// 100 C for Fast) so the SSD1680 picks a shorter waveform — ~1.0 s against
+// Normal's ~2.6 s. That is a real trade: they degrade in genuinely cold ambient,
+// where FULL_NORMAL's true OTP waveform is the safe fallback.
 //
-// Whether a given panel tolerates that lie varies by lot. It held on earlier
-// boards and failed visibly on a newly assembled one, and a badge that renders
-// dirty is worse than a badge that takes another 1.6 s to render. Correctness is
-// the better default; Fast and Fastest stay available in Settings for anyone who
-// wants the speed back on a panel that handles them.
-static int16_t sFullSpeed = 0;
+// This briefly defaulted to NORMAL after a newly assembled board rendered every
+// frame banded. That turned out to be a HARDWARE fault, not the waveform — the
+// SSD1680's external booster (R8 2.2 ohm current sense, L1 47 uH) could not build
+// VGH/VGL, so pixels only partially flipped. A different panel on the same board
+// banded identically, which is what localised it. Replacing R8 and L1 fixed it.
+//
+// So Fastest is back, and it is the better default on two counts: it saves 1.6 s
+// of boost-converter current per full refresh on a 50 mAh cell, AND it shortens
+// the high-current window on a rail that browns out. Normal and Fast remain in
+// Settings for cold environments or a panel lot that dislikes the lie.
+static int16_t sFullSpeed = 2;
 static int16_t sLifeGens = 1;      // -> LIFEGEN_N
 
 static const SettingDef SETTINGS[] = {
