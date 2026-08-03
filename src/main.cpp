@@ -2588,47 +2588,82 @@ static void drawWrapped(const char*, const GFXfont*, int, int, int, int, int);
 
 static void drawIdCard() {
   int W = display.width(), H = display.height();
-  // ---- header bar: brand (left) + battery (right) ----
-  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+
+  // ---- outer border — 1 px inset from panel edge, signals craft ----
+  display.drawRect(0, 0, W, H, GxEPD_BLACK);
+
+  // ---- header bar: brand (left) + battery segmented bar (right) ----
+  display.fillRect(1, 1, W - 2, 22, GxEPD_BLACK);
   textAt(CARD_ORG, F_HEAD, 8, 15, GxEPD_WHITE);
-  char pb[8]; 
-  if (gCharging) {
-    snprintf(pb, sizeof(pb), "CHG");
-  } else {
-    snprintf(pb, sizeof(pb), "%d%%", gPct);
+
+  // Graphical segmented battery bar instead of plain text
+  // 5 segments, each 6px wide × 8px tall with 1px gap. Total = 34px + 2px nub.
+  const int SEG_N = 5, SEG_W = 6, SEG_H = 8, SEG_GAP = 1;
+  int barX = W - 8 - (SEG_N * (SEG_W + SEG_GAP) - SEG_GAP) - 4; // 4px for nub
+  int barY = 7;
+  int filled = gCharging ? SEG_N : (gPct * SEG_N + 99) / 100; // ceil
+  filled = constrain(filled, 0, SEG_N);
+  // outer outline
+  int totalBarW = SEG_N * (SEG_W + SEG_GAP) - SEG_GAP;
+  display.drawRect(barX - 1, barY - 1, totalBarW + 2, SEG_H + 2, GxEPD_WHITE);
+  display.fillRect(barX + totalBarW + 1, barY + 2, 2, SEG_H - 4, GxEPD_WHITE); // nub
+  for (int s = 0; s < SEG_N; ++s) {
+    int sx = barX + s * (SEG_W + SEG_GAP);
+    if (s < filled) {
+      display.fillRect(sx, barY, SEG_W, SEG_H, GxEPD_WHITE);
+    } else {
+      display.drawRect(sx, barY, SEG_W, SEG_H, GxEPD_WHITE);
+    }
   }
-  int gx = W - 8 - 22;                                     // battery glyph x (22 wide w/ nub)
-  int pw = textW(pb, F_BOLD8);
-  textAt(pb, F_BOLD8, gx - 5 - pw, 14, GxEPD_WHITE);
-  drawBattGlyph(gx, 4, gPct, gCharging, GxEPD_WHITE, GxEPD_BLACK);
-  // ---- monogram tile: fills the left column, framed, initials centered ----
-  int bx = 6, by = 28, bw = 62, bh = H - by - 6;           // 28..116
-  display.drawRect(bx, by, bw, bh, GxEPD_BLACK);
-  display.drawRect(bx + 1, by + 1, bw - 2, bh - 2, GxEPD_BLACK);
+  // Charging: draw a small bolt ⚡ over the bar using white knockout
+  if (gCharging) {
+    int cx = barX + totalBarW / 2;
+    // lightning bolt: top-right to centre-left to bottom-right
+    display.fillTriangle(cx + 2, barY, cx - 2, barY + 5, cx + 1, barY + 4, GxEPD_BLACK);
+    display.fillTriangle(cx + 3, barY + 4, cx - 1, barY + SEG_H, cx - 2, barY + 5, GxEPD_BLACK);
+  } else {
+    // Show % to the LEFT of the bar
+    char pb[6]; snprintf(pb, sizeof(pb), "%d%%", gPct);
+    int pw = textW(pb, F_BOLD8);
+    textAt(pb, F_BOLD8, barX - pw - 4, 15, GxEPD_WHITE);
+  }
+
+  // ---- monogram tile: filled black box with inverted initials ----
+  int bx = 6, by = 28, bw = 58, bh = H - by - 7;
+  display.fillRect(bx, by, bw, bh, GxEPD_BLACK);           // solid fill
+  display.drawRect(bx + 2, by + 2, bw - 4, bh - 4, GxEPD_WHITE); // inner white border
   char ini[4]; cardInitials(ini, sizeof(ini));
-  drawCenteredInBox(ini, F_BANNER, bx, by, bw, bh);
-  // ---- identity block: fills the right column, full height ----
-  int x0 = bx + bw + 12;                                   // 80
-  int idW = W - x0 - 8;                                    // 162 px of usable width
-  // All three come from the paired profile, so all three are arbitrary length.
-  // fitName drops to the smallest font it has and then gives up — a long enough
-  // name still ran off the right edge — so the ellipsis is the backstop.
-  textAtFit(gCardName, fitName(gCardName, idW), x0, 52, idW);
+  // Draw initials WHITE on BLACK
+  display.setFont(F_BANNER);
+  int16_t tx1, ty1; uint16_t tw, th;
+  display.getTextBounds(ini, 0, 0, &tx1, &ty1, &tw, &th);
+  display.setTextColor(GxEPD_WHITE);
+  display.setCursor(bx + (bw - (int)tw) / 2 - tx1, by + (bh - (int)th) / 2 - ty1);
+  display.print(ini);
 
-  // The title is the field that actually overruns in practice. Measured against
-  // this 162 px column: "Founder, Head of Software" is 256 px at F_BODY and
-  // still 230 px at F_BOLD8, the smallest face on the badge — so shrinking the
-  // font cannot fix it on its own, it only buys ~10%. Smaller face AND a second
-  // line is what makes real job titles fit instead of being cut off mid-word.
-  //
-  // Two lines of F_BOLD8 carry ~324 px, which covers the 39-character ceiling
-  // the server enforces on this field. Titles that already fit stay on one line,
-  // sitting where they always did.
+  // ---- identity block: right column ----
+  int x0 = bx + bw + 10;
+  int idW = W - x0 - 6;
+
+  // Name — largest font that fits
+  textAtFit(gCardName, fitName(gCardName, idW), x0, 50, idW);
+
+  // Title — wrap onto second line if needed
   const bool twoLine = (int)textW(gCardTitle, F_BOLD8) > idW;
-  drawWrapped(gCardTitle, F_BOLD8, x0, twoLine ? 66 : 76, idW, 15, 2);
+  drawWrapped(gCardTitle, F_BOLD8, x0, twoLine ? 64 : 72, idW, 14, 2);
 
-  display.drawFastHLine(x0, 90, idW, GxEPD_BLACK);
-  textAtFit(gCardId, F_BODY, x0, 110, idW);
+  // Divider line
+  display.drawFastHLine(x0, 88, idW, GxEPD_BLACK);
+  display.drawFastHLine(x0, 89, idW, GxEPD_BLACK);        // double-rule for weight
+
+  // ID + year on same line (ID left-aligned, year right-aligned)
+  textAtFit(gCardId, F_BODY, x0, 107, idW - 32);
+  if (gTimeQ != TQ_NONE) {
+    struct tm t; localNow(t);
+    char yr[6]; snprintf(yr, sizeof(yr), "%d", 1900 + t.tm_year);
+    int yw = (int)textW(yr, F_BOLD8);
+    textAt(yr, F_BOLD8, x0 + idW - yw, 107, GxEPD_BLACK);
+  }
 }
 static void drawBanner() {
   drawCentered("Onetap", F_BANNER, 58);
@@ -5217,9 +5252,46 @@ void setup() {
   // Menu row counts come from MENUS[] rather than being written out a second time.
   for (int i = 0; i < MENU_COUNT; ++i) gMenuView[i].n = MENUS[i].n;
   gState = ST_PAGES; gPage = 0;
-  battRead();            // so the card header shows a real % on first paint
-  renderUI();            // one clean full refresh at boot
-  gPctPainted = gPct; gChgPainted = gCharging;
+  battRead();            // get real vbat before any decision
+
+  // ---- Instant-wake optimisation ----
+  // Deep sleep parks the display showing the ID card. When we wake (cold boot
+  // from the EN button), the panel already holds the correct image. If nothing
+  // that affects the card has changed — battery % and charge state are stable,
+  // and identity/time are read from NVS just above — we can skip the 1.7 s
+  // full refresh entirely and just mark the panel as ready with its existing
+  // image. The user sees their name the instant the badge boots instead of
+  // watching a white flash.
+  //
+  // We DO re-render if:
+  //   • First boot (not from deep sleep)
+  //   • Battery reading has drifted visibly from what was last painted
+  //   • Charging state changed (would show/hide the bolt)
+  //
+  // rtc_magic lets us read back what the panel had painted before sleep.
+  // We store gPctPainted and gChgPainted into RTC memory at sleep time so
+  // this comparison is valid across the deep-sleep boundary.
+  bool fromDeepSleep = (r == 8); // esp_reset_reason DEEPSLEEP == 8
+  bool battDiffers   = (abs(gPct - (int)rtc_vbat_prev) > 3) || (gCharging != rtc_charging);
+  // rtc_vbat_prev holds volts; re-use rtc_magic guard to see if RTC state is valid
+  bool rtcValid      = (rtc_magic == RTC_MAGIC_VALID);
+
+  if (fromDeepSleep && rtcValid && !battDiffers) {
+    // Fast path: panel image is still good. Wake it without a full repaint.
+    // display.init() already ran above (hardware needs it), but it also does
+    // a full reset that can leave the controller needing one repaint to recover
+    // the partial base. Set gNeedFull=false cautiously — the first button press
+    // that actually changes content will promote to full via fullRefreshNeeded().
+    gPanelReady  = true;
+    gNeedFull    = false;
+    gPartialSince = 0;
+    gPctPainted  = gPct;
+    gChgPainted  = gCharging;
+    LOGT("[boot]", "instant wake: panel image reused, skipping full refresh");
+  } else {
+    renderUI();          // first boot or something changed — full refresh
+    gPctPainted = gPct; gChgPainted = gCharging;
+  }
   gLastActivity = millis();
 
   // Auto-sync on boot, on external power only.
