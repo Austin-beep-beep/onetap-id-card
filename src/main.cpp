@@ -177,14 +177,63 @@ static const char* gResetReason = "?";
 #define FW_SEMVER  "1.5.5"
 #define FW_VERSION "Labs Id v" FW_SEMVER
 
+// ---------------------------------------------------------------------------
+//  GIFT EDITION  (-DBADGE_EDITION_GIFT, env:esp32s3_n4r8_gift)
+// ---------------------------------------------------------------------------
+// One badge, built for one person, given away rather than issued.
+//
+// This is NOT a team badge with a different name on it, and the difference is
+// deliberate: a team badge is a thin client for the dashboard — it pairs to an
+// account, pulls that person's tasks, and is useless the moment it cannot reach
+// the API. A gift must not have that dependency. Someone will pick this up in
+// two years, press a button, and it has to still say the right thing. So the
+// gift image is self-contained: the identity, the words and the story are
+// compiled in, and nothing on it phones home for content.
+//
+// Concretely, the gift build differs from the team build by:
+//   * a presentation plaque instead of the ID card              (drawGiftCard)
+//   * a five-card story deck on LEFT instead of the pipeline    (drawGift)
+//   * no pairing, no task sync, no dashboard OTA — those rows are gone from
+//     the menus entirely rather than left in to fail
+//   * Wi-Fi kept, for exactly one thing: NTP, so the clock is right
+//
+// Why a build flag rather than a runtime setting: the failure this prevents is
+// this badge quietly pulling a team member's task list, and a runtime toggle is
+// one stray button press away from doing that. A flag cannot be flipped in the
+// field.
+#ifdef BADGE_EDITION_GIFT
+// Split across two lines on purpose. "Rev. Dr. Praveen Martis SJ" measures
+// 243 px at F_HEAD and 330 px at F_NAME12 against a 250 px panel, so the whole
+// string only fits in the SMALLEST face on the badge — which is the wrong size
+// for the one name this object exists to carry. Honorific small above, name
+// large below is both what fits and what a plaque does anyway.
+#define GIFT_HONORIFIC  "Rev. Dr."
+#define GIFT_NAME       "Praveen Martis SJ"          // 227 px at F_NAME12
+#define GIFT_TITLE      "Vice Chancellor"
+#define GIFT_ORG        "St Aloysius, Mangaluru"     // 197 px at F_BOLD8
+// The full legal name of the institution does not fit on the plaque at any
+// readable size (324 px at F_BOLD8). It gets a line of its own on the
+// dedication card, where there is room for it.
+#define GIFT_ORG_FULL   "St Aloysius (Deemed to be University), Mangaluru"
+#endif
+
 // Identity is RUNTIME now, not compile-time. Once the badge is paired it pulls
 // name/title/ID from that person's dashboard profile and caches them in NVS, so
 // one firmware image serves every badge and whoever pairs it owns it. The
 // defines below are only the pre-pairing fallback — what a freshly flashed,
 // never-paired badge shows.
+//
+// On the gift build they are not a fallback, they are the whole story: nothing
+// ever overwrites them, because nothing it talks to knows who he is.
+#ifdef BADGE_EDITION_GIFT
+#define CARD_NAME_DEFAULT  GIFT_HONORIFIC " " GIFT_NAME
+#define CARD_TITLE_DEFAULT GIFT_TITLE
+#define CARD_ID_DEFAULT    "GIFT 01"
+#else
 #define CARD_NAME_DEFAULT  "Melwin"
 #define CARD_TITLE_DEFAULT "Product CIA"
 #define CARD_ID_DEFAULT    "ID-200"
+#endif
 static char gCardName[40]  = CARD_NAME_DEFAULT;
 static char gCardTitle[40] = CARD_TITLE_DEFAULT;
 static char gCardId[20]    = CARD_ID_DEFAULT;
@@ -431,7 +480,17 @@ enum State { ST_PAGES, ST_MENU, ST_SETTINGS, ST_QR, ST_I2C, ST_SYSINFO,
              // makes the SCREENS[] table readable. The three are one drill-down:
              // projects -> that project's tasks -> one task.
              ST_PIPELINE, ST_PROJECT, ST_TASK, ST_PAIR, ST_SYNC, ST_FWUP,
-             ST_TTT, ST_DICE, ST_HILO, ST_2048, ST_SNAKE, ST_LIFE, ST_SIMON, ST_COUNT };
+             ST_TTT, ST_DICE, ST_HILO, ST_2048, ST_SNAKE, ST_LIFE, ST_SIMON,
+             // Gift edition only: the story deck LEFT opens, where the pipeline
+             // would be. LAST in the enum, not next to the pipeline it replaces,
+             // so that compiling it out shifts no other state number and the team
+             // image is unchanged to the byte. SCREENS[] is ordered by this enum
+             // and a mismatch there is a jump through a function pointer into the
+             // wrong screen — which is what the static_assert on ST_COUNT catches.
+#ifdef BADGE_EDITION_GIFT
+             ST_GIFT,
+#endif
+             ST_COUNT };
 static State gState = ST_PAGES;
 
 // Per-screen behaviour flags. SF_NO_SLEEP is the important one: light sleep would
@@ -453,6 +512,38 @@ struct Screen {
 // is gone entirely, superseded by the pipeline screen LEFT opens.
 static int  gPage = 0;
 static const int NUM_PAGES = 1;
+
+#ifdef BADGE_EDITION_GIFT
+// ---- the story deck --------------------------------------------------------
+// Five cards, stepped with RIGHT, reached with LEFT from the plaque. This is
+// the part of the gift that is not the plaque: what we are, who built it, and
+// what it is made of.
+//
+// Every string here is ASCII on purpose. The Aftika headers cover codepoints
+// 32..126 and nothing else, and Adafruit_GFX silently draws NOTHING for a glyph
+// outside that range — so an em-dash or a curly quote pasted in from a document
+// does not look wrong on the panel, it looks like a missing word. Hyphens and
+// straight quotes only.
+enum GiftCardId : int { GC_WHY, GC_LABS, GC_TEAM, GC_BADGE, GC_CONNECT, GC_N };
+static int gGiftCard = GC_WHY;
+
+// ⚠ FILL THIS IN before flashing the badge you actually hand over.
+// These two are placeholders taken from what the repo already knew — the
+// badge's own pre-pairing default and the dashboard's owner. The rest of the
+// team is not something the source tree can tell me.
+//
+// Limits, both enforced by test/host/measure.py rather than left to be
+// discovered on the hardware: five rows fit on the card, and a name has about
+// 16 characters beside a short role before giftRow() ellipsises it. Run
+//     python3 test/host/measure.py
+// after editing this table; it prints the exact name and role that will not fit.
+struct GiftPerson { const char* name; const char* role; };
+static const GiftPerson GIFT_TEAM[] = {
+  { "Austin Lawrence", "Founder" },
+  { "Melwin",          "Product" },
+};
+static const int GIFT_TEAM_N = (int)(sizeof(GIFT_TEAM) / sizeof(GIFT_TEAM[0]));
+#endif
 
 // ---- reusable scrolling list (menus, settings, I2C scan results) ------------
 struct ListView { int8_t sel, top, n; };
@@ -476,22 +567,46 @@ static void listMove(ListView& v, int delta, int rows = LIST_ROWS) {
 enum MenuId : uint8_t { MENU_ROOT, MENU_GAMES, MENU_TOOLS, MENU_COUNT };
 struct MenuDef { const char* title; const char* const* items; int8_t n; };
 
+// Row 0 is the one contextual feature on the badge, and it is what LEFT opens
+// from the home screen. On a team badge that is the work pipeline; on the gift
+// there is no work, so the same slot holds the story. Same row count either way,
+// so nothing below it renumbers.
+#ifdef BADGE_EDITION_GIFT
+static const char* const ITEMS_ROOT[]  = { "About This Gift", "Games", "Tools", "Settings",
+                                           "Back to Card" };
+#else
 static const char* const ITEMS_ROOT[]  = { "Pipeline", "Games", "Tools", "Settings",
                                            "Back to Card" };
+#endif
 static const char* const ITEMS_GAMES[] = { "2048", "Snake", "Tic-Tac-Toe", "Game of Life",
                                            "Simon", "Dice Roll", "Higher / Lower", "< Back" };
 // The launcher used to switch on bare row numbers, so inserting an item here
 // silently re-pointed every row below it. TL_* below is the single source of
 // order: add a name to both lists and nothing else has to be renumbered.
-static const char* const ITEMS_TOOLS[] = { "Badge Front", "Auth Mark",
+static const char* const ITEMS_TOOLS[] = { "Badge Front",
+#ifdef BADGE_EDITION_GIFT
+                                           "Makers Mark",
+#else
+                                           "Auth Mark",
+#endif
                                            "QR Code", "Clock", "Stopwatch", "Timer",
                                            "Qwiic Scan", "Wi-Fi Setup", "WiFi / OTA",
                                            "System Info", "CPU & Memory", "Battery Detail",
+#ifndef BADGE_EDITION_GIFT
                                            // The two dashboard-facing items sit
                                            // together at the end: one links the
                                            // badge to a person, the other pulls
                                            // what that link makes available.
+                                           //
+                                           // Both are absent from the gift build.
+                                           // Neither can work without pairing this
+                                           // badge to a team account, and pairing
+                                           // it would replace the name on the
+                                           // plaque with whoever tapped Pair —
+                                           // so the rows are removed rather than
+                                           // left in to fail politely.
                                            "Pair Badge", "Check for Update",
+#endif
                                            "< Back" };
 
 // Counts derive from the arrays. They used to be written out three times — here,
@@ -504,7 +619,10 @@ static const char* const ITEMS_TOOLS[] = { "Badge Front", "Auth Mark",
 // than opening the wrong screen on the hardware.
 enum ToolRow : int {
   TL_BANNER, TL_AUTH, TL_QR, TL_CLOCK, TL_STOPWATCH, TL_TIMER, TL_I2C,
-  TL_SETUP, TL_NET, TL_SYSINFO, TL_HWINFO, TL_BATTADV, TL_PAIR, TL_FWUP,
+  TL_SETUP, TL_NET, TL_SYSINFO, TL_HWINFO, TL_BATTADV,
+#ifndef BADGE_EDITION_GIFT
+  TL_PAIR, TL_FWUP,
+#endif
   TL_BACK, TL_COUNT
 };
 static_assert(TL_COUNT == NELEM(ITEMS_TOOLS), "ToolRow must match ITEMS_TOOLS");
@@ -847,7 +965,11 @@ struct QrPayload { const char* label; const char* data; };
 // into drawQr's "payload too long" branch.
 static char gQrContact[96] = "";
 static QrPayload QR_PAYLOADS[] = {
+#ifdef BADGE_EDITION_GIFT
+  { "Onetap Labs", gQrContact },
+#else
   { "Contact", gQrContact },
+#endif
   { "Website", "https://onetaplabs.com" },
 };
 static const int QR_N = sizeof(QR_PAYLOADS) / sizeof(QR_PAYLOADS[0]);
@@ -870,6 +992,15 @@ static void mecardName(char* out, size_t n) {
 // modules are marginal to scan off e-paper — so dropping ORG/URL is strictly
 // better than shipping a QR that no phone can read.
 static void qrRebuildContact() {
+#ifdef BADGE_EDITION_GIFT
+  // On a team badge the contact QR is the wearer's own card, so someone can scan
+  // it and keep their details. Handing the recipient a QR of himself would be a
+  // strange gift; what he might actually want is a way to reach the people who
+  // made it. Fixed string, so nothing needs rebuilding when the name is set.
+  snprintf(gQrContact, sizeof(gQrContact),
+           "MECARD:N:%s;URL:onetaplabs.com;;", CARD_ORG);
+  return;
+#else
   char nm[64];
   mecardName(nm, sizeof(nm));
   const uint16_t cap = QR_CAP_L[4];
@@ -887,6 +1018,7 @@ static void qrRebuildContact() {
   // A name alone that cannot fit v4 means something is badly wrong with the
   // profile; truncate rather than hand drawQr an unencodable payload.
   gQrContact[cap] = 0;
+#endif
 }
 
 // ===========================================================================
@@ -1071,6 +1203,17 @@ static char      gSyncMsg[40] = "";     // last sync outcome, shown on the scree
 static void qrRebuildContact();      // fwd: the contact QR embeds the name
 
 static void identityLoad() {
+#ifdef BADGE_EDITION_GIFT
+  // The gift badge's identity is compiled in and nothing is allowed to replace
+  // it — least of all NVS.
+  //
+  // This is not theoretical. The board this image gets flashed onto will almost
+  // certainly have been a development badge first, and flashing does not erase
+  // the NVS partition: the previous owner's name, title and ID are still sitting
+  // in it. Without this the plaque would come up at first boot reading somebody
+  // else's name, which is the single worst way this object could fail.
+  return;
+#else
   gPrefs.begin(NVS_NS, true);
   String n = gPrefs.getString(K_NAME, "");
   String t = gPrefs.getString(K_TITLE, "");
@@ -1081,6 +1224,7 @@ static void identityLoad() {
   if (n.length()) strlcpy(gCardName,  n.c_str(), sizeof(gCardName));
   if (t.length()) strlcpy(gCardTitle, t.c_str(), sizeof(gCardTitle));
   if (i.length()) strlcpy(gCardId,    i.c_str(), sizeof(gCardId));
+#endif
 }
 static void identitySave(const char* n, const char* t, const char* i) {
   gPrefs.begin(NVS_NS, false);
@@ -1110,7 +1254,21 @@ static void tokenClear() {
   gPrefs.end();
   gDevToken[0] = 0;
 }
+#ifdef BADGE_EDITION_GIFT
+// Hard false, and this one line is what makes the gift build safe rather than
+// merely tidy. Removing the Pair and Update rows from the menus takes away the
+// ways IN to pairing, but it does not take away a token already sitting in NVS
+// from when this board was a development badge — and both auto-sync triggers
+// (boot-on-power, and the 10-minute charger poll) are gated on this function,
+// not on a menu. Left alone, a re-flashed board would quietly pull a team
+// member's profile and tasks over the gift the first time it saw a charger.
+//
+// Every network path that needs an account — sync, OTA, the pipeline — asks
+// this question first, so answering it once here closes all of them at once.
+static bool badgePaired() { return false; }
+#else
 static bool badgePaired() { return gDevToken[0] != 0; }
+#endif
 
 // ---- pipeline cache ---------------------------------------------------------
 // Cheap CRC32 (bitwise, no table — this runs a few times a day on ~1.2 KB, so
@@ -2554,6 +2712,56 @@ static void drawCenteredInBox(const char* s, const GFXfont* f, int bx, int by, i
 // wrap long job titles onto a second line.
 static void drawWrapped(const char*, const GFXfont*, int, int, int, int, int);
 
+#ifdef BADGE_EDITION_GIFT
+// ---- the plaque ------------------------------------------------------------
+// The gift's home screen, and the image the panel holds when the badge is
+// asleep or flat — which is most of the time. It has to be the thing you would
+// want to be looking at, so it is a presentation plaque, not an ID card.
+//
+// Layout is a fixed set of baselines rather than anything computed, because
+// every string on it is a compile-time constant that has been measured against
+// the real font tables (test/host/measure.py). Widths, centred on 250 px:
+//
+//     PRESENTED TO             F_BOLD8   127
+//     Rev. Dr.                 F_BOLD8    63
+//     Praveen Martis SJ        F_NAME12  227   <- 11 px of margin each side
+//     Vice Chancellor          F_BODY    150
+//     St Aloysius, Mangaluru   F_BOLD8   197
+//
+// The name at F_NAME12 is the tight one. It is also the point of the object, so
+// it gets the largest face it can have, and the double rule is inset to 3/5 px
+// to leave it that clearance.
+static void drawGiftPlaque() {
+  int W = display.width(), H = display.height();
+
+  // Double frame. A gift is a framed thing; the team card's solid black header
+  // bar reads as chrome, which is the opposite of what this wants.
+  display.drawRect(3, 3, W - 6,  H - 6,  GxEPD_BLACK);
+  display.drawRect(5, 5, W - 10, H - 10, GxEPD_BLACK);
+
+  // Sizes step DOWN the whole way — 8pt eyebrow, 8pt honorific, 12pt name, rule,
+  // 10pt title, 8pt institution — so the name is unambiguously the subject and
+  // everything else defers to it. The first draft had the title in F_BODY
+  // (Regular 9pt) over the institution in F_BOLD8 (Bold 8pt), which put the
+  // heaviest ink on the LAST line and made the plaque read bottom-up.
+  drawCentered("PRESENTED TO", F_BOLD8,  19);
+  drawCentered(GIFT_HONORIFIC, F_BOLD8,  42);
+  drawCentered(GIFT_NAME,      F_NAME12, 68);
+  display.drawFastHLine(50, 76, W - 100, GxEPD_BLACK);
+  // "Vice Chancellor" has no descenders, which is what lets the institution sit
+  // 16 px under it without the two lines touching.
+  drawCentered(GIFT_TITLE,     F_NAME10, 95);
+  drawCentered(GIFT_ORG,       F_BOLD8, 111);
+
+  // No battery meter here, unlike the team card, and that is the deliberate
+  // difference: a plaque with a fuel gauge on it is a gadget. It appears only
+  // once the charge is low enough to be worth acting on, in the top-right
+  // corner inside the frame — clear of "PRESENTED TO", which ends at x=188.
+  if (gPct <= 20 && !gCharging)
+    drawBattGlyph(W - 34, 12, gPct, false, GxEPD_BLACK, GxEPD_WHITE);
+}
+#endif
+
 static void drawIdCard() {
   int W = display.width(), H = display.height();
   // ---- header bar: brand (left) + battery (right) ----
@@ -2598,8 +2806,16 @@ static void drawBanner() {
   drawCentered("LABS",   F_BANNER, 100);
 }
 static void drawAuth() {
+#ifdef BADGE_EDITION_GIFT
+  // The team badge's mark says INTERNAL AUTH because that is what it is for.
+  // On the gift it would be both meaningless and faintly cold, so the same
+  // screen says the true thing about this particular object instead.
+  drawCentered("Onetap Labs",  F_NAME12, 52);
+  drawCentered("MADE BY HAND", F_BODY,   84);
+#else
   drawCentered("Onetap Labs",   F_NAME12, 52);
   drawCentered("INTERNAL AUTH", F_BODY,   84);
+#endif
 }
 // Track plus proportional thumb on the right edge. Shared by the list chrome and
 // the project list: same scrollbar, different row counts, and the geometry was
@@ -3756,8 +3972,137 @@ static void drawPair() {
   textAt("HOME = cancel", F_BOLD8, tx, 116, GxEPD_BLACK);
 }
 
+#ifdef BADGE_EDITION_GIFT
+// ---- the story deck --------------------------------------------------------
+// LEFT from the plaque, RIGHT to step through, HOME to come back. Five cards:
+// why, who we are, who built it, what it is, and where to find us.
+//
+// Prose cards get five lines of F_BOLD8 on a 234 px column. That is roughly
+// 125 characters, and the copy below is written to it — test/host/measure.py
+// checks the literal one-liners, and the wrapped blocks were run through the
+// same font tables before being committed. Overrunning five lines does not
+// wrap onto a sixth: drawWrapped stops at maxLines and the tail is simply gone.
+static const int GIFT_BODY_Y = 38, GIFT_BODY_DY = 15, GIFT_BODY_LINES = 5;
+// Rows on the team and spec cards, and the hairline that separates the content
+// from the prompt bar. Without that rule the fifth line of prose sits 13 px
+// above "HOME = back" and the prompt reads as a sixth line of the sentence.
+static const int GIFT_ROW_Y = 44, GIFT_ROW_DY = 18, GIFT_RULE_Y = 105;
+
+// Five rows is what fits between the header band and the prompt. Adding a sixth
+// name would silently drop it off the bottom, so the build stops here instead.
+static_assert(GIFT_TEAM_N <= 5, "GIFT_TEAM: only five rows fit - add a second card");
+
+static void giftHeader(const char* title) {
+  int W = display.width();
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt(title, F_HEAD, 8, 15, GxEPD_WHITE);
+  char n[12]; snprintf(n, sizeof(n), "%d / %d", gGiftCard + 1, GC_N);
+  textAt(n, F_BOLD8, W - 8 - (int)textW(n, F_BOLD8), 15, GxEPD_WHITE);
+}
+static void giftBody(const char* s) {
+  drawWrapped(s, F_BOLD8, 8, GIFT_BODY_Y, display.width() - 16,
+              GIFT_BODY_DY, GIFT_BODY_LINES);
+}
+// Label left, value right, on one baseline. Used by both the team card and the
+// spec card, which are the same shape: a short thing and a shorter thing.
+//
+// The fonts are a parameter because the two cards emphasise opposite columns.
+// On the spec card the value is the answer ("ESP32-S3") and the label is just
+// the question, so the value is bold. On the team card the NAME is the point,
+// so it takes the bold face — which is also what makes it fit: "Austin
+// Lawrence" is 160 px at F_BODY against a 155 px column and would have been
+// ellipsised to "Austin Lawrenc...", and is 144 px at F_BOLD8.
+static void giftRow(const char* label, const char* value, int y,
+                    const GFXfont* lf = F_BODY, const GFXfont* vf = F_BOLD8) {
+  int W = display.width();
+  int vw = value ? (int)textW(value, vf) : 0;
+  if (value) textAt(value, vf, W - 8 - vw, y, GxEPD_BLACK);
+  int labelMax = W - 16 - (vw ? vw + 8 : 0);
+  textAtFit(label, lf, 8, y, labelMax);
+}
+
+static void drawGift() {
+  switch (gGiftCard) {
+    case GC_WHY:
+      giftHeader("WITH GRATITUDE");
+      // Exactly five lines at F_BOLD8 on a 234 px column, with the last one
+      // ending at 159 px. There is no sixth line: drawWrapped stops at maxLines
+      // and drops the rest silently, so this copy has about three words of
+      // headroom and not a sentence more. test/host/measure.py checks it.
+      giftBody("To the Vice Chancellor of " GIFT_ORG_FULL
+               " - with gratitude from all of us at Onetap Labs.");
+      break;
+
+    case GC_LABS:
+      giftHeader("ONETAP LABS");
+      giftBody("We build the whole thing ourselves: our own circuit boards, the "
+               "firmware that runs on them, and the software behind it.");
+      break;
+
+    case GC_TEAM: {
+      giftHeader("THE TEAM");
+      // Both columns in F_BOLD8. The role was F_BODY, which is a 9pt face and so
+      // WIDER than the 8pt bold — "Founder" at 81 px left "Austin Lawrence" a
+      // 9 px gap and the two columns ran together. At F_BOLD8 the role is 71 px
+      // and the gap is 19 px, which is the difference between a table and a
+      // sentence.
+      for (int i = 0; i < GIFT_TEAM_N; ++i)
+        giftRow(GIFT_TEAM[i].name, GIFT_TEAM[i].role,
+                GIFT_ROW_Y + i * GIFT_ROW_DY, F_BOLD8, F_BOLD8);
+      break;
+    }
+
+    case GC_BADGE:
+      giftHeader("THIS BADGE");
+      giftRow("Brain",  "ESP32-S3",       GIFT_ROW_Y);
+      giftRow("Screen", "2.13in e-paper", GIFT_ROW_Y + GIFT_ROW_DY);
+      giftRow("Power",  "USB-C, LiPo",    GIFT_ROW_Y + GIFT_ROW_DY * 2);
+      giftRow("Input",  "Five buttons",   GIFT_ROW_Y + GIFT_ROW_DY * 3);
+      break;
+
+    case GC_CONNECT: {
+      // No header band: drawQrAt wants the full 122 px of height to render the
+      // code at a scale a phone camera can actually resolve.
+      //
+      // "https://onetaplabs.com" is 22 bytes, so qrPickVersion returns 2 (cap
+      // 32): 25 modules plus a 2-module quiet zone is 29, scaled x4 = 116 px,
+      // and drawQrAt hands back tx = 4 + 116 + 10 = 130. That leaves a 112 px
+      // column, which is why the URL is set over two lines rather than one —
+      // "onetaplabs.com" is 137 px at F_BOLD8 and would run off the edge.
+      int tx = drawQrAt("https://onetaplabs.com", 4);
+      if (tx < 0) { drawCentered("onetaplabs.com", F_NAME11, 64); break; }
+      textAt("Everything",  F_BOLD8, tx, 44, GxEPD_BLACK);
+      textAt("we build",    F_BOLD8, tx, 62, GxEPD_BLACK);
+      textAt("lives here.", F_BOLD8, tx, 80, GxEPD_BLACK);
+      // The domain is deliberately NOT spelled out beside the code. It does not
+      // fit on one line — "onetaplabs.com" is 137 px against a 112 px column —
+      // and split over two it reads as two unrelated words rather than a URL.
+      // The QR carries it; Tools > QR Code has it again as a Website payload.
+      //
+      // This card's way out sits in its own column too. The usual full-width
+      // prompt bar would lie across the bottom of the code and its quiet zone,
+      // which is enough to stop some scanners resolving it. 111 px at tx=130
+      // ends at 241, inside the panel.
+      textAt("HOME = back", F_BOLD8, tx, 112, GxEPD_BLACK);
+      break;
+    }
+  }
+  // RIGHT wraps from the last card back to the first (see keyGift), so "next"
+  // is true on every card including this one — there is no last-card variant to
+  // write. The QR card is the exception only because it draws its own hint.
+  if (gGiftCard != GC_CONNECT) {
+    display.drawFastHLine(8, GIFT_RULE_Y, display.width() - 16, GxEPD_BLACK);
+    drawPrompt("HOME = back", "RIGHT = next", 118);
+  }
+}
+#endif
+
 // Home. One screen, deliberately: see NUM_PAGES.
+#ifdef BADGE_EDITION_GIFT
+static void drawPages() { drawGiftPlaque(); }
+#else
 static void drawPages() { drawIdCard(); }
+#endif
 
 // ===========================================================================
 //  Navigation
@@ -3794,7 +4139,11 @@ static void launchSelected() {
   int sel = gMenuView[gMenuId].sel;
   switch (gMenuId) {
     case MENU_ROOT:
+#ifdef BADGE_EDITION_GIFT
+      if      (sel == 0) { gGiftCard = 0; gotoState(ST_GIFT); }
+#else
       if      (sel == 0) { gPipeView.sel = gPipeView.top = 0; gotoState(ST_PIPELINE); }
+#endif
       else if (sel == 1) openMenu(MENU_GAMES);
       else if (sel == 2) openMenu(MENU_TOOLS);
       else if (sel == 3) gotoState(ST_SETTINGS);
@@ -3824,8 +4173,10 @@ static void launchSelected() {
         case TL_SYSINFO:   battRead(); gSysPage = 0; gotoState(ST_SYSINFO); break;
         case TL_HWINFO:    gHwView.sel = gHwView.top = 0; gotoState(ST_HWINFO); break;
         case TL_BATTADV:   battRead(); gotoState(ST_BATTADV); break;
+#ifndef BADGE_EDITION_GIFT
         case TL_PAIR:      gPairPhase = PP_IDLE; gPairMsg[0] = 0; gotoState(ST_PAIR); break;
         case TL_FWUP:      gFwPhase = FW_IDLE; gFwMsg[0] = 0; gotoState(ST_FWUP); break;
+#endif
         default:           openMenu(MENU_ROOT); break;
       }
       break;
@@ -3845,9 +4196,25 @@ static void launchSelected() {
 //   HOME  -> already home; a repaint is the honest response to "take me home".
 static void keyPages(int idx, bool) {
   if      (idx == B_HOME)  gotoPage(0);
+#ifdef BADGE_EDITION_GIFT
+  // Same button, same meaning — "the one thing behind this screen". On the gift
+  // that is the story rather than the work.
+  else if (idx == B_LEFT)  { gGiftCard = GC_WHY; gotoState(ST_GIFT); }
+#else
   else if (idx == B_LEFT)  { gPipeView.sel = gPipeView.top = 0; gotoState(ST_PIPELINE); }
+#endif
   else if (idx == B_DOWN)  openMenu();
 }
+#ifdef BADGE_EDITION_GIFT
+// RIGHT steps forward and wraps, LEFT steps back — the same pair that moves
+// through the QR payloads, so it is the one navigation idiom on the badge that
+// is already learned. HOME leaves, as it does everywhere.
+static void keyGift(int idx, bool) {
+  if      (idx == B_HOME)  gotoPage(0);
+  else if (idx == B_RIGHT) { gGiftCard = (gGiftCard + 1) % GC_N;          renderUI(); }
+  else if (idx == B_LEFT)  { gGiftCard = (gGiftCard + GC_N - 1) % GC_N;   renderUI(); }
+}
+#endif
 // Badge Front / Auth Mark: no controls of their own, so every key steps back to
 // where you came from. Reached only from Tools.
 static void keyCardFace(int idx, bool) {
@@ -4497,6 +4864,9 @@ static const Screen SCREENS[] = {
   /* ST_SNAKE    */ { drawSnake,    keySnake,    SF_GAME },
   /* ST_LIFE     */ { drawLife,     keyLife,     SF_GAME },
   /* ST_SIMON    */ { drawSimon,    keySimon,    SF_GAME },
+#ifdef BADGE_EDITION_GIFT
+  /* ST_GIFT     */ { drawGift,     keyGift,     0 },
+#endif
 };
 static_assert(sizeof(SCREENS) / sizeof(SCREENS[0]) == ST_COUNT, "SCREENS must cover every State");
 
@@ -4525,6 +4895,13 @@ static void leaveState() {
 // update flow) a second radio session would fight the one already running —
 // badgeSync() calls radioBegin()/radioEnd() and would tear theirs down.
 static bool syncAllowedHere() {
+#ifdef BADGE_EDITION_GIFT
+  // Nothing to sync: this badge is not paired to an account and never will be,
+  // so long-LEFT would spin up the radio, talk to the API, and come back with
+  // "not paired". Better that the gesture does nothing at all than that it
+  // spends ten seconds explaining a concept the recipient has no use for.
+  return false;
+#else
   // SF_NO_SLEEP already marks exactly the screens that own the radio — the setup
   // portal, Wi-Fi/OTA, pairing and the update flow — because holding a radio is
   // precisely why they must not sleep. Reading the flag instead of re-listing
@@ -4535,6 +4912,7 @@ static bool syncAllowedHere() {
   // ST_SYNC carries no flag of its own (its sync is synchronous, so loop() never
   // reaches the sleep check while it is up) but must still refuse re-entry.
   return gState != ST_SYNC;
+#endif
 }
 
 // The two global gestures. Both are long presses, because both are things you

@@ -116,6 +116,59 @@ def width(s, alias):
     return total
 
 
+# The gift deck's prose column: 250 px panel less an 8 px margin each side, and
+# the number of lines drawGift() asks drawWrapped() for. Kept in step with
+# GIFT_BODY_LINES / the maxW argument in src/main.cpp.
+GIFT_BODY_W = 234
+GIFT_BODY_LINES = 5
+
+
+def join_literals(expr, defines):
+    """C adjacent-string-literal concatenation: `"a" MACRO "b"` -> 'a...b'.
+
+    Returns None if any piece is something this cannot resolve, so an
+    unrecognised expression is skipped rather than silently measured as "".
+    """
+    out = []
+    for tok in re.finditer(r'"((?:[^"\\]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*)', expr):
+        lit, sym = tok.group(1), tok.group(2)
+        if lit is not None:
+            out.append(lit.encode().decode("unicode_escape"))
+        elif sym in defines:
+            out.append(defines[sym])
+        else:
+            return None
+    return "".join(out) if out else None
+
+
+def wrap(s, alias, maxW, maxLines):
+    """Port of drawWrapped() in src/main.cpp — same greedy break, same give-up.
+
+    Returns (lines_drawn, dropped). `dropped` is the bug: text the panel will
+    never show because drawWrapped ran out of lines.
+    """
+    out, line, p = [], "", 0
+    while p < len(s) and len(out) < maxLines:
+        sp = s.find(" ", p)
+        wlen = (sp - p) if sp != -1 else len(s) - p
+        word = s[p : p + wlen]
+        cand = (line + " " + word) if line else word
+        if width(cand, alias) > maxW and line:
+            out.append(line)
+            line = word
+        else:
+            line = cand
+        p += wlen
+        while p < len(s) and s[p] == " ":
+            p += 1
+    dropped = p < len(s)
+    if line and len(out) < maxLines:
+        out.append(line)
+    elif line:
+        dropped = True
+    return out, dropped
+
+
 def main():
     src = open(MAIN, encoding="utf8").read()
 
@@ -137,7 +190,73 @@ def main():
             line = src[: m.start()].count("\n") + 1
             failures.append((line, text, font, x, w, right))
 
-    print(f"measured {checked} literal textAt() strings against {PANEL_W} px")
+    # drawCentered("literal", F_FONT, baseline) — centred text cannot run off the
+    # RIGHT edge without also running off the left, so the test is that the whole
+    # string is narrower than the panel. It needs checking separately because the
+    # gift plaque is built almost entirely out of this call, and its widest line
+    # (the name, at F_NAME12) clears the frame by 6 px.
+    cpat = re.compile(
+        r'drawCentered\(\s*(?:"((?:[^"\\]|\\.)*)"|([A-Z_][A-Z0-9_]*))\s*,\s*(F_[A-Z0-9_]+)\s*,',
+        re.S,
+    )
+    # #define NAME "value" — so drawCentered(GIFT_NAME, ...) is measured as the
+    # string it actually expands to rather than skipped.
+    defines = dict(
+        re.findall(r'^\s*#define\s+([A-Z_][A-Z0-9_]*)\s+"((?:[^"\\]|\\.)*)"\s*$', src, re.M)
+    )
+    for m in cpat.finditer(src):
+        raw, sym, font = m.group(1), m.group(2), m.group(3)
+        if raw is None:
+            if sym not in defines:
+                continue  # not a literal we can resolve; runtime strings clip elsewhere
+            raw = defines[sym]
+        text = raw.encode().decode("unicode_escape")
+        w = width(text, font)
+        checked += 1
+        if w > PANEL_W:
+            line = src[: m.start()].count("\n") + 1
+            failures.append((line, text, font, "centred", w, w))
+
+    # giftBody("..." MACRO "...") — word-wrapped prose, which fails in a way the
+    # checks above cannot see. drawWrapped() stops at maxLines and returns; the
+    # words past the last line are not truncated with an ellipsis, they are just
+    # never drawn. A paragraph three words too long renders as a sentence that
+    # stops mid-thought and looks deliberate. So re-run the wrap here.
+    for m in re.finditer(r"giftBody\(\s*((?:[^();]|\([^()]*\))*?)\s*\)\s*;", src, re.S):
+        text = join_literals(m.group(1), defines)
+        if text is None:
+            continue
+        lines, dropped = wrap(text, "F_BOLD8", GIFT_BODY_W, GIFT_BODY_LINES)
+        checked += 1
+        if dropped:
+            line = src[: m.start()].count("\n") + 1
+            shown = " ".join(lines)
+            failures.append(
+                (line, f"...{text[len(shown):][:40]!r} NEVER DRAWN", "F_BOLD8",
+                 f"{len(lines)}ln", 0, 0)
+            )
+
+    # GIFT_TEAM[] — the roster on the gift badge's team card. This is checked
+    # because it is the one table someone is expected to edit by hand before
+    # flashing, and it is drawn by giftRow(): name in F_BOLD8 from x=8, role
+    # right-aligned in F_BODY, 8 px between them. A name wider than what is left
+    # is ellipsised, so a real person's name silently becomes "Christopher D...".
+    m = re.search(r"GIFT_TEAM\[\]\s*=\s*\{(.*?)\};", src, re.S)
+    if m:
+        for row in re.finditer(
+            r'\{\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\}', m.group(1)
+        ):
+            name, role = (g.encode().decode("unicode_escape") for g in row.groups())
+            avail = PANEL_W - 16 - width(role, "F_BODY") - 8
+            nw = width(name, "F_BOLD8")
+            checked += 1
+            if nw > avail:
+                line = src[: m.start()].count("\n") + 1
+                failures.append(
+                    (line, f"{name!r} beside {role!r}", "F_BOLD8", "roster", nw, nw - avail + PANEL_W)
+                )
+
+    print(f"measured {checked} literal textAt()/drawCentered()/giftBody()/GIFT_TEAM strings against {PANEL_W} px")
     if failures:
         print(f"\n{len(failures)} OVERFLOW:")
         for line, text, font, x, w, right in failures:
