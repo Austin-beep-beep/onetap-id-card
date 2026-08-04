@@ -174,7 +174,7 @@ static const char* gResetReason = "?";
 // The image also has to *contain* FW_VERSION as a literal for
 // scripts/publish-firmware.mjs to check, which is what catches the classic
 // mistake of bumping the number and publishing yesterday's binary.
-#define FW_SEMVER  "1.5.5"
+#define FW_SEMVER  "1.5.6"
 #define FW_VERSION "Labs Id v" FW_SEMVER
 
 // ---------------------------------------------------------------------------
@@ -1378,7 +1378,33 @@ static void wifiCredsClear() {
 }
 
 static bool radioConfigured() { return gWifiSsid[0] != 0; }
-static bool radioAllowed()    { return gCharging || gVbat > RADIO_MIN_V; }
+// The floor a charger is allowed to buy you past. Charging does NOT lift the
+// gate on its own, and that correction is the whole point of this constant.
+//
+// The old rule was `gCharging || gVbat > RADIO_MIN_V` — charging bypassed the
+// voltage check entirely, on the assumption that a charger means plenty of
+// power. On this board that assumption is backwards. The MCP73831 is a charger,
+// not a power path: there is no reservoir behind it, so the ~350 mA TX burst
+// comes out of the cell regardless. On a current-limited 500 mA laptop port the
+// charger is ALSO drawing its programmed current from the same supply, so a
+// flat-and-charging cell is the worst case for bringing the radio up, not the
+// best — and the old gate said yes at exactly that moment. The result was a
+// reboot with no message, which is how a bad rail looks when the code that was
+// supposed to refuse instead waved it through.
+//
+// 3.6 V is above the sag that browns out the 3.3 V regulator under a TX burst
+// while still letting a charging badge connect within a minute or two of being
+// plugged in. A cell that has been on a wall adapter for even a short while
+// clears it; one that is genuinely empty does not, and the user gets
+// "Battery too low - plug in USB" instead of a mystery reset.
+static const float RADIO_MIN_CHG_V = 3.60f;
+static bool radioAllowed() {
+  if (gVbat > RADIO_MIN_V) return true;
+  // ⚠ gCharging is INFERRED from a rising voltage, not read from the charger —
+  // CHARGE_STAT_PIN is -1 on this revision. So it is a hint, never a licence:
+  // it can only lower the bar to RADIO_MIN_CHG_V, never remove it.
+  return gCharging && gVbat > RADIO_MIN_CHG_V;
+}
 
 static void webBegin(bool captive);   // fwd: defined with the portal, below
 static void webEnd();
@@ -1469,7 +1495,8 @@ static bool radioBegin(uint32_t timeoutMs = 15000, bool withWeb = true) {
   }
   battRead();                              // last trustworthy reading before ADC2 goes away
   if (!radioAllowed()) {
-    LOGT("[wifi]", "refused: vbat=%.2fV below %.2fV and not charging", gVbat, RADIO_MIN_V);
+    LOGT("[wifi]", "refused: vbat=%.2fV below %.2fV (charging=%s, floor while charging %.2fV)",
+         gVbat, RADIO_MIN_V, gCharging ? "yes" : "no", RADIO_MIN_CHG_V);
     snprintf(gNetMsg, sizeof(gNetMsg), "Battery too low - plug in USB"); return false;
   }
   LOGT("[wifi]", "connecting ssid=\"%s\" (pass %u chars) timeout=%lums vbat=%.2fV heap=%u",
