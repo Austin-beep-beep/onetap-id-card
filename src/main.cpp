@@ -2589,16 +2589,14 @@ static void drawWrapped(const char*, const GFXfont*, int, int, int, int, int);
 static void drawIdCard() {
   int W = display.width(), H = display.height();
 
-  // ---- outer border (1 px) ----
+  // ---- outer border — 1 px inset from panel edge ----
   display.drawRect(0, 0, W, H, GxEPD_BLACK);
-  // ---- inner prestige border (1 px, inset 3 px) ----
-  display.drawRect(3, 3, W - 6, H - 6, GxEPD_BLACK);
 
   // ---- header bar: brand (left) + battery segmented bar (right) ----
   display.fillRect(1, 1, W - 2, 22, GxEPD_BLACK);
   textAt(CARD_ORG, F_HEAD, 8, 15, GxEPD_WHITE);
 
-  // Graphical segmented battery bar — 5 segments × 6 px wide
+  // Graphical segmented battery bar — 5 segments × 6 px wide × 8 px tall
   const int SEG_N = 5, SEG_W = 6, SEG_H = 8, SEG_GAP = 1;
   int barX = W - 8 - (SEG_N * (SEG_W + SEG_GAP) - SEG_GAP) - 4;
   int barY = 7;
@@ -2622,17 +2620,10 @@ static void drawIdCard() {
     textAt(pb, F_BOLD8, barX - pw - 4, 15, GxEPD_WHITE);
   }
 
-  // ---- product subtitle strip — centred below header ----
-  display.fillRect(1, 23, W - 2, 10, GxEPD_BLACK);
-  const char* subtitle = "LABS ID";
-  int sw = (int)textW(subtitle, F_BOLD8);
-  textAt(subtitle, F_BOLD8, (W - sw) / 2, 31, GxEPD_WHITE);
-
-  // ---- monogram tile: double-mat inner border ----
-  int bx = 6, by = 38, bw = 56, bh = H - by - 8;
+  // ---- monogram tile: filled black box with inverted initials ----
+  int bx = 6, by = 28, bw = 58, bh = H - by - 7;
   display.fillRect(bx, by, bw, bh, GxEPD_BLACK);
   display.drawRect(bx + 2, by + 2, bw - 4, bh - 4, GxEPD_WHITE);
-  display.drawRect(bx + 4, by + 4, bw - 8, bh - 8, GxEPD_WHITE);
 
   char ini[4]; cardInitials(ini, sizeof(ini));
   display.setFont(F_BANNER);
@@ -2643,27 +2634,27 @@ static void drawIdCard() {
   display.print(ini);
 
   // ---- identity block: right column ----
-  int x0 = bx + bw + 8;
-  int idW = W - x0 - 7;
+  int x0 = bx + bw + 10;
+  int idW = W - x0 - 6;
 
   // Name — largest font that fits
-  textAtFit(gCardName, fitName(gCardName, idW), x0, 56, idW);
+  textAtFit(gCardName, fitName(gCardName, idW), x0, 50, idW);
 
   // Title — wrap onto second line if needed
   const bool twoLine = (int)textW(gCardTitle, F_BOLD8) > idW;
-  drawWrapped(gCardTitle, F_BOLD8, x0, twoLine ? 70 : 78, idW, 14, 2);
+  drawWrapped(gCardTitle, F_BOLD8, x0, twoLine ? 64 : 72, idW, 14, 2);
 
-  // Double-rule divider — clear of title baseline
-  display.drawFastHLine(x0, 96, idW, GxEPD_BLACK);
-  display.drawFastHLine(x0, 98, idW, GxEPD_BLACK);
+  // Double-rule divider
+  display.drawFastHLine(x0, 88, idW, GxEPD_BLACK);
+  display.drawFastHLine(x0, 89, idW, GxEPD_BLACK);
 
   // ID left-aligned; year right-aligned (from RTC)
-  textAtFit(gCardId, F_BODY, x0, 112, idW - 32);
+  textAtFit(gCardId, F_BODY, x0, 107, idW - 32);
   if (gTimeQ != TQ_NONE) {
     struct tm t; localNow(t);
     char yr[6]; snprintf(yr, sizeof(yr), "%d", 1900 + t.tm_year);
     int yw = (int)textW(yr, F_BOLD8);
-    textAt(yr, F_BOLD8, x0 + idW - yw, 112, GxEPD_BLACK);
+    textAt(yr, F_BOLD8, x0 + idW - yw, 107, GxEPD_BLACK);
   }
 }
 static void drawBanner() {
