@@ -176,7 +176,7 @@ static void scoreSave(const char* key, uint32_t score);
 // The image also has to *contain* FW_VERSION as a literal for
 // scripts/publish-firmware.mjs to check, which is what catches the classic
 // mistake of bumping the number and publishing yesterday's binary.
-#define FW_SEMVER  "1.5.6"
+#define FW_SEMVER  "1.6.0"
 #define FW_VERSION "Labs Id v" FW_SEMVER
 
 // ---------------------------------------------------------------------------
