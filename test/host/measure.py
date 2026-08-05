@@ -119,8 +119,13 @@ def width(s, alias):
 # The gift deck's prose column: 250 px panel less an 8 px margin each side, and
 # the number of lines drawGift() asks drawWrapped() for. Kept in step with
 # GIFT_BODY_LINES / the maxW argument in src/main.cpp.
+PANEL_H = 122
 GIFT_BODY_W = 234
 GIFT_BODY_LINES = 5
+
+# Sokoban levels are an 8x8 grid flattened into one string; sokoReset() walks
+# exactly this many cells.
+SOKO_CELLS = 64
 
 
 def join_literals(expr, defines):
@@ -169,6 +174,68 @@ def wrap(s, alias, maxW, maxLines):
     return out, dropped
 
 
+def split_functions(src):
+    """Yield (name, body, start_offset) for each file-scope function definition.
+
+    Crude but sufficient: a definition starts at a line beginning in column 0 that
+    ends in `{`, and runs to the next line that is exactly `}`.
+    """
+    lines = src.split("\n")
+    starts = []
+    for i, ln in enumerate(lines):
+        m = re.match(r"^(?:static\s+)?[A-Za-z_][\w:<>*&\s]*?\b(\w+)\s*\([^;]*\)\s*\{\s*$", ln)
+        if m:
+            starts.append((i, m.group(1)))
+    for i, name in starts:
+        for j in range(i + 1, len(lines)):
+            if lines[j] == "}":
+                off = sum(len(l) + 1 for l in lines[:i])
+                yield name, "\n".join(lines[i:j]), off
+                break
+
+
+def const_locals(body):
+    """Integer locals with a single, statically-evaluable assignment.
+
+    Only `int a = <expr>` forms, where <expr> is arithmetic over literals,
+    already-resolved locals, and display.width()/height(). Any name that is
+    assigned or mutated more than once is dropped — a variable that moves is not
+    something a static check may reason about.
+    """
+    env = {"__W": PANEL_W, "__H": PANEL_H}
+    # Comments first, and not as a tidiness measure: a comment explaining
+    # "drawn at cx=20" reads to the scanner below as a second assignment to cx,
+    # which silently disqualifies the variable and turns the whole check off for
+    # that string. Prose must not be parsed as code.
+    text = re.sub(r"//[^\n]*", "", body)
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = text.replace("display.width()", "__W").replace("display.height()", "__H")
+
+    counts = {}
+    for m in re.finditer(r"\b(\w+)\s*(?:\+\+|--|[-+*/]?=(?!=))", text):
+        counts[m.group(1)] = counts.get(m.group(1), 0) + 1
+
+    for m in re.finditer(r"\bint\s+([^;{}()]+);", text):
+        for decl in m.group(1).split(","):
+            if "=" not in decl:
+                continue
+            name, _, expr = decl.partition("=")
+            name, expr = name.strip(), expr.strip()
+            if not re.fullmatch(r"\w+", name) or counts.get(name, 0) != 1:
+                continue
+            if not re.fullmatch(r"[\w\s+\-*/()]+", expr):
+                continue
+            try:
+                env[name] = int(
+                    eval(  # noqa: S307 - arithmetic over a whitelisted charset only
+                        compile(expr, "<expr>", "eval"), {"__builtins__": {}}, dict(env)
+                    )
+                )
+            except Exception:
+                continue
+    return env
+
+
 def main():
     src = open(MAIN, encoding="utf8").read()
 
@@ -189,6 +256,30 @@ def main():
         if right > PANEL_W:
             line = src[: m.start()].count("\n") + 1
             failures.append((line, text, font, x, w, right))
+
+    # textAt("literal", F_FONT, <local>, ...) — the same check, but where x is a
+    # named local rather than a number. This was a blind spot covering 42 call
+    # sites, almost all of them the game side panels, and it is where
+    # "GAME OVER! RIGHT=Restart" hid: 236 px drawn at cx=20, ending 6 px past the
+    # panel. Locals are resolved only when they are assigned exactly once from
+    # plain arithmetic, so anything that moves at runtime is skipped rather than
+    # guessed at.
+    xpat = re.compile(
+        r'textAt\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*(F_[A-Z0-9_]+)\s*,\s*([A-Za-z_]\w*)\s*,', re.S
+    )
+    for fname, body, off in split_functions(src):
+        env = const_locals(body)
+        for m in xpat.finditer(body):
+            raw, font, var = m.group(1), m.group(2), m.group(3)
+            if var not in env:
+                continue
+            text = raw.encode().decode("unicode_escape")
+            x = env[var]
+            w = width(text, font)
+            checked += 1
+            if x + w > PANEL_W:
+                line = src[: off + m.start()].count("\n") + 1
+                failures.append((line, text, font, f"{var}={x}", w, x + w))
 
     # drawCentered("literal", F_FONT, baseline) — centred text cannot run off the
     # RIGHT edge without also running off the left, so the test is that the whole
@@ -256,7 +347,39 @@ def main():
                     (line, f"{name!r} beside {role!r}", "F_BOLD8", "roster", nw, nw - avail + PANEL_W)
                 )
 
-    print(f"measured {checked} literal textAt()/drawCentered()/giftBody()/GIFT_TEAM strings against {PANEL_W} px")
+    # sokoLevels[] — each level is an 8x8 grid written as eight adjacent string
+    # literals that the compiler concatenates into one 64-char run. Nothing
+    # checks that each literal is 8 characters, and a row one space short does
+    # not fail to compile, does not crash, and does not necessarily even look
+    # wrong: the deficit is absorbed by whatever follows, silently sliding every
+    # later row one cell left. L3 shipped 63 characters. sokoReset() then reads
+    # l[63], which lands on the string's NUL terminator.
+    m = re.search(r"sokoLevels\[\]\s*=\s*\{(.*?)\n\};", src, re.S)
+    if m:
+        body = re.sub(r"//[^\n]*", "", m.group(1))
+        for n, part in enumerate(p for p in body.split(",") if p.strip()):
+            grid = "".join(
+                lit.encode().decode("unicode_escape")
+                for lit in re.findall(r'"((?:[^"\\]|\\.)*)"', part)
+            )
+            checked += 1
+            players = grid.count("@")
+            boxes = sum(grid.count(c) for c in "$OD")
+            targets = sum(grid.count(c) for c in ".od")
+            why = []
+            if len(grid) != SOKO_CELLS:
+                why.append(f"{len(grid)} chars, want {SOKO_CELLS}")
+            if players != 1:
+                why.append(f"{players} players, want 1")
+            if boxes != targets:
+                why.append(f"{boxes} boxes vs {targets} targets")
+            if why:
+                line = src[: m.start()].count("\n") + 1
+                failures.append(
+                    (line, f"sokoLevels[{n}]: " + "; ".join(why), "-", "level", 0, 0)
+                )
+
+    print(f"measured {checked} literal textAt()/drawCentered()/giftBody()/GIFT_TEAM/sokoLevels items against {PANEL_W} px")
     if failures:
         print(f"\n{len(failures)} OVERFLOW:")
         for line, text, font, x, w, right in failures:

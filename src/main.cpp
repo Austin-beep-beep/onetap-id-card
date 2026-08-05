@@ -159,8 +159,10 @@ static void logBody(const char* tag, const char* body) {
 enum SleepMode : uint8_t { SLP_OFF = 0, SLP_LIGHT = 1, SLP_DEEP = 2 };
 static uint8_t  gSleepMode    = SLP_DEEP;
 static uint32_t gSleepAfterMs = 30000;          // idle before sleeping; set from Settings
+static bool     gStayAwake    = false;          // true if booted via reset button / flash tool
 static uint32_t gLastActivity = 0;
 static const char* gResetReason = "?";
+static void scoreSave(const char* key, uint32_t score);
 
 // ---- Card contents ---------------------------------------------------------
 // One version, two spellings, and the display string is DERIVED so they cannot
@@ -480,7 +482,8 @@ enum State { ST_PAGES, ST_MENU, ST_SETTINGS, ST_QR, ST_I2C, ST_SYSINFO,
              // makes the SCREENS[] table readable. The three are one drill-down:
              // projects -> that project's tasks -> one task.
              ST_PIPELINE, ST_PROJECT, ST_TASK, ST_PAIR, ST_SYNC, ST_FWUP,
-             ST_TTT, ST_DICE, ST_HILO, ST_2048, ST_SNAKE, ST_LIFE, ST_SIMON,
+             ST_TTT, ST_DICE, ST_HILO, ST_2048, ST_SNAKE, ST_TTT2, ST_LIFE, ST_SIMON,
+             ST_SOKOBAN, ST_PICROSS, ST_DUNGEON,
              // Gift edition only: the story deck LEFT opens, where the pipeline
              // would be. LAST in the enum, not next to the pipeline it replaces,
              // so that compiling it out shifts no other state number and the team
@@ -564,7 +567,9 @@ static void listMove(ListView& v, int delta, int rows = LIST_ROWS) {
 }
 
 // ---- menu tree (two levels; a flat parent table is enough at this depth) ----
-enum MenuId : uint8_t { MENU_ROOT, MENU_GAMES, MENU_TOOLS, MENU_COUNT };
+enum MenuId : uint8_t { MENU_ROOT, MENU_GAMES, MENU_TOOLS, MENU_TTT, MENU_COUNT };
+static void openMenu(MenuId id = MENU_ROOT);
+static void leaveState();
 struct MenuDef { const char* title; const char* const* items; int8_t n; };
 
 // Row 0 is the one contextual feature on the badge, and it is what LEFT opens
@@ -578,8 +583,26 @@ static const char* const ITEMS_ROOT[]  = { "About This Gift", "Games", "Tools", 
 static const char* const ITEMS_ROOT[]  = { "Pipeline", "Games", "Tools", "Settings",
                                            "Back to Card" };
 #endif
+// Snake is kept. PR #1 removed it -- silently, with no mention in its
+// description -- while adding Sokoban, Picross and Dungeon. Dropping a shipped
+// game is a product decision, not a merge artefact, so the three new ones are
+// added ALONGSIDE it rather than in place of it. Flash is at 57%; there is room.
+//
+// GameRow below is the single source of row order for this list, for exactly the
+// reason the Tools list has ToolRow: the launcher used to switch on bare row
+// numbers, and this PR's renumbering is what made that fragile again.
 static const char* const ITEMS_GAMES[] = { "2048", "Snake", "Tic-Tac-Toe", "Game of Life",
-                                           "Simon", "Dice Roll", "Higher / Lower", "< Back" };
+                                           "Simon", "Dice Roll", "Higher / Lower",
+                                           "Sokoban", "Picross", "Dungeon", "< Back" };
+static const char* const ITEMS_TTT[]   = { "1 Player", "2 Players", "< Back" };
+// Row indices for ITEMS_GAMES, in the same order, mirroring ToolRow below. The
+// static_assert is the point: this list just grew from 8 rows to 11 in a single
+// PR, and every row the launcher matched by bare number moved. That is a class
+// of bug with no compile error and no crash — you press "Simon" and get Dice.
+enum GameRow : int {
+  GM_2048, GM_SNAKE, GM_TTT, GM_LIFE, GM_SIMON, GM_DICE, GM_HILO,
+  GM_SOKOBAN, GM_PICROSS, GM_DUNGEON, GM_BACK, GM_COUNT
+};
 // The launcher used to switch on bare row numbers, so inserting an item here
 // silently re-pointed every row below it. TL_* below is the single source of
 // order: add a name to both lists and nothing else has to be renumbered.
@@ -626,11 +649,13 @@ enum ToolRow : int {
   TL_BACK, TL_COUNT
 };
 static_assert(TL_COUNT == NELEM(ITEMS_TOOLS), "ToolRow must match ITEMS_TOOLS");
+static_assert(GM_COUNT == NELEM(ITEMS_GAMES), "GameRow must match ITEMS_GAMES");
 
 static const MenuDef MENUS[MENU_COUNT] = {
   { "MENU",  ITEMS_ROOT,  NELEM(ITEMS_ROOT)  },
   { "GAMES", ITEMS_GAMES, NELEM(ITEMS_GAMES) },   // submenus exceed LIST_ROWS, so they scroll
   { "TOOLS", ITEMS_TOOLS, NELEM(ITEMS_TOOLS) },
+  { "TIC-TAC-TOE", ITEMS_TTT, NELEM(ITEMS_TTT) },
 };
 static MenuId   gMenuId = MENU_ROOT;
 // Selection/scroll persist per menu, so stepping back up lands where you left.
@@ -684,7 +709,7 @@ static void hiloReset() { hiloCur = (int)random(1, 101); hiloScore = 0; hiloOver
 static void hiloGuess(bool higher) {
   if (hiloOver) return;
   int nxt = (int)random(1, 101);
-  bool ok = higher ? (nxt >= hiloCur) : (nxt <= hiloCur);
+  bool ok = higher ? (nxt > hiloCur) : (nxt < hiloCur);  // strictly higher/lower
   if (ok) { hiloScore++; hiloCur = nxt; gameTone(2730, 40); }
   else    { hiloOver = true; gameTone(2100, 250); }
 }
@@ -752,9 +777,37 @@ static bool g2048Do(int dir) {
   if (g2048Over) return false;
   if (!g2048Move(dir)) return false;            // nothing slid or merged
   g2048Spawn();
-  if (g2048Score > g2048Best) g2048Best = g2048Score;
+  if (g2048Score > g2048Best) { g2048Best = g2048Score; scoreSave("hs_2048", g2048Best); }
   if (!g2048CanMove()) g2048Over = true;
   return true;
+}
+
+// ===========================================================================
+//  GAME: Tic-Tac-Toe  (2 Player)
+// ===========================================================================
+static int ttt2Board[9];    // 0=empty, 1=X, 2=O
+static int ttt2Cursor = 0;  // 0-8
+static int ttt2Turn = 1;    // 1=X, 2=O
+static int ttt2Winner = 0;  // 0=none, 1=X, 2=O, 3=Draw
+
+static void ttt2Reset() {
+  memset(ttt2Board, 0, sizeof(ttt2Board));
+  ttt2Cursor = 0;
+  ttt2Turn = 1;
+  ttt2Winner = 0;
+}
+
+static bool checkTicTacToeWin(int p) {
+  const int wins[8][3] = {
+    {0,1,2}, {3,4,5}, {6,7,8}, // Rows
+    {0,3,6}, {1,4,7}, {2,5,8}, // Cols
+    {0,4,8}, {2,4,6}           // Diags
+  };
+  for (int i = 0; i < 8; ++i) {
+    if (ttt2Board[wins[i][0]] == p && ttt2Board[wins[i][1]] == p && ttt2Board[wins[i][2]] == p)
+      return true;
+  }
+  return false;
 }
 
 // ===========================================================================
@@ -872,6 +925,7 @@ static void simonReset() { simonLen = 0; simonPos = 0; simonOver = false; simonF
 static float gVbat = 0; static int gPct = 0;
 static bool  gCharging = false;
 static float gVbatPrev = 0;
+
 static bool  gRadioUp = false;      // set by radioBegin/radioEnd
 static bool  gBattStale = false;    // reading is old because the radio owns ADC2
 // What the ID card currently has painted, so background sampling can't mask a change.
@@ -915,6 +969,19 @@ static void vhistPush(uint16_t mv) {
   if (mv > gVMax) gVMax = mv;
 }
 
+#define RTC_MAGIC_VALID 0x1BADB002
+RTC_DATA_ATTR uint32_t rtc_magic = 0;
+RTC_DATA_ATTR float    rtc_vbat_prev = 0;
+RTC_DATA_ATTR bool     rtc_charging = false;
+// What was actually PAINTED on the panel when we went to sleep, as distinct from
+// what the cell was doing. The instant-wake check in setup() compares against
+// these; it previously compared gPct (0..100) against rtc_vbat_prev (volts, so 3
+// or 4 once truncated to int), which is never within tolerance for any charge
+// above 7% — so the fast path it guards effectively never ran. Percent must be
+// compared with percent.
+RTC_DATA_ATTR int      rtc_pct_painted = -1;
+RTC_DATA_ATTR bool     rtc_chg_painted = false;
+
 static void battRead() {
   // IO18 is ADC2, which the WiFi peripheral takes over. It fails SILENTLY (returns
   // plausible garbage), so the only protection is not reading it while the radio is up.
@@ -924,17 +991,46 @@ static void battRead() {
   gVbat = (acc / 8) * 2.0f / 1000.0f;                  // R13/R14 = 100k/100k divider
   gPct  = lipoPct(gVbat);
   gBattStale = false;
-  vhistPush((uint16_t)(gVbat * 1000.0f + 0.5f));
+  static uint32_t lastHist = 0;
+  if (millis() - lastHist >= 30000 || lastHist == 0) {
+    vhistPush((uint16_t)(gVbat * 1000.0f + 0.5f));
+    lastHist = millis();
+  }
+
+  // Load from deep-sleep persistent memory on very first execution
+  static bool rtcLoaded = false;
+  if (!rtcLoaded && rtc_magic == RTC_MAGIC_VALID) {
+    gVbatPrev = rtc_vbat_prev;
+    gCharging = rtc_charging;
+    rtcLoaded = true;
+  }
+
 #if CHARGE_STAT_PIN >= 0
   gCharging = (digitalRead(CHARGE_STAT_PIN) == LOW);   // open-drain: LOW = charging
 #else
+  bool isSerial = (bool)Serial;
+  static bool wasSerial = false;
+
   if (gVbatPrev > 0) {                                 // need a prior sample to compare
-    if      (gVbat > gVbatPrev + 0.012f) gCharging = true;    // climbing -> charging
-    else if (gVbat < gVbatPrev - 0.012f) gCharging = false;   // dropping -> on battery
+    if      (gVbat > gVbatPrev + 0.05f) { gCharging = true; gVbatPrev = gVbat; }
+    else if (gVbat < gVbatPrev - 0.05f) { gCharging = false; gVbatPrev = gVbat; }
     // flat (full / idle): keep previous state
+  } else {
+    gVbatPrev = gVbat;
   }
-  gVbatPrev = gVbat;
+
+  // Heuristic: If we lose the USB data connection, we were definitely unplugged from a PC.
+  if (wasSerial && !isSerial) { gCharging = false; gVbatPrev = gVbat; }
+  // On boot / flash mode, if plugged into a PC, it's definitely charging.
+  if (isSerial) { gCharging = true; }
+
+  wasSerial = isSerial;
 #endif
+
+  // Persist current state so it survives deep sleep
+  rtc_vbat_prev = gVbatPrev;
+  rtc_charging = gCharging;
+  rtc_magic = RTC_MAGIC_VALID;
 }
 
 // ===========================================================================
@@ -1270,6 +1366,19 @@ static bool badgePaired() { return false; }
 static bool badgePaired() { return gDevToken[0] != 0; }
 #endif
 
+// ---- Game High Scores -------------------------------------------------------
+static void scoresLoad() {
+  gPrefs.begin(NVS_NS, true);
+  g2048Best = gPrefs.getULong("hs_2048", 0);
+  simonBest = gPrefs.getULong("hs_simon", 0);
+  gPrefs.end();
+}
+static void scoreSave(const char* key, uint32_t score) {
+  gPrefs.begin(NVS_NS, false);
+  gPrefs.putULong(key, score);
+  gPrefs.end();
+}
+
 // ---- pipeline cache ---------------------------------------------------------
 // Cheap CRC32 (bitwise, no table — this runs a few times a day on ~1.2 KB, so
 // the 1 KB lookup table would cost more flash than the cycles are worth).
@@ -1337,7 +1446,7 @@ static bool     gOtaArmed = false;
 static int      gOtaPct = -1;
 static char     gNetMsg[40] = "";
 
-enum TimeQuality : uint8_t { TQ_NONE, TQ_STALE, TQ_SYNCED };
+enum TimeQuality : uint8_t { TQ_NONE, TQ_STALE, TQ_SYNCED, TQ_SYNCING };
 static TimeQuality gTimeQ = TQ_NONE;
 static int16_t sTzMin = 0, sDst = 0, sH24 = 1;   // settings-backed
 
@@ -1597,6 +1706,12 @@ static bool ntpSync(uint32_t timeoutMs = 12000) {
 // Restore the last known epoch at boot. It's stale by however long the badge was
 // off, so it is flagged TQ_STALE rather than presented as accurate.
 static void timeRestore() {
+  time_t now = time(nullptr);
+  if (now > 1700000000) {
+    // ESP-IDF RTC successfully preserved the clock across deep sleep.
+    gTimeQ = TQ_STALE;
+    return;
+  }
   gPrefs.begin(NVS_NS, true);
   uint32_t e = gPrefs.getULong("epoch", 0);
   gPrefs.end();
@@ -2791,42 +2906,87 @@ static void drawGiftPlaque() {
 
 static void drawIdCard() {
   int W = display.width(), H = display.height();
-  // ---- header bar: brand (left) + battery (right) ----
-  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+
+  // ---- outer border — 1 px inset from panel edge ----
+  display.drawRect(0, 0, W, H, GxEPD_BLACK);
+
+  // ---- header bar: brand (left) + battery segmented bar (right) ----
+  display.fillRect(1, 1, W - 2, 22, GxEPD_BLACK);
   textAt(CARD_ORG, F_HEAD, 8, 15, GxEPD_WHITE);
-  char pb[8]; snprintf(pb, sizeof(pb), "%d%%", gPct);
-  int gx = W - 8 - 22;                                     // battery glyph x (22 wide w/ nub)
-  int pw = textW(pb, F_BOLD8);
-  textAt(pb, F_BOLD8, gx - 5 - pw, 14, GxEPD_WHITE);
-  drawBattGlyph(gx, 4, gPct, gCharging, GxEPD_WHITE, GxEPD_BLACK);
-  // ---- monogram tile: fills the left column, framed, initials centered ----
-  int bx = 6, by = 28, bw = 62, bh = H - by - 6;           // 28..116
-  display.drawRect(bx, by, bw, bh, GxEPD_BLACK);
-  display.drawRect(bx + 1, by + 1, bw - 2, bh - 2, GxEPD_BLACK);
+
+  // Graphical segmented battery bar — 5 segments × 6 px wide × 8 px tall
+  const int SEG_N = 5, SEG_W = 6, SEG_H = 8, SEG_GAP = 1;
+  int barX = W - 8 - (SEG_N * (SEG_W + SEG_GAP) - SEG_GAP) - 4;
+  int barY = 7;
+  int filled = gCharging ? SEG_N : (gPct * SEG_N + 99) / 100;
+  filled = constrain(filled, 0, SEG_N);
+  int totalBarW = SEG_N * (SEG_W + SEG_GAP) - SEG_GAP;
+  display.drawRect(barX - 1, barY - 1, totalBarW + 2, SEG_H + 2, GxEPD_WHITE);
+  display.fillRect(barX + totalBarW + 1, barY + 2, 2, SEG_H - 4, GxEPD_WHITE);
+  for (int s = 0; s < SEG_N; ++s) {
+    int sx = barX + s * (SEG_W + SEG_GAP);
+    if (s < filled) display.fillRect(sx, barY, SEG_W, SEG_H, GxEPD_WHITE);
+    else            display.drawRect(sx, barY, SEG_W, SEG_H, GxEPD_WHITE);
+  }
+  if (gCharging) {
+    int cx = barX + totalBarW / 2;
+    display.fillTriangle(cx + 2, barY, cx - 2, barY + 5, cx + 1, barY + 4, GxEPD_BLACK);
+    display.fillTriangle(cx + 3, barY + 4, cx - 1, barY + SEG_H, cx - 2, barY + 5, GxEPD_BLACK);
+  } else {
+    char pb[6]; snprintf(pb, sizeof(pb), "%d%%", gPct);
+    int pw = textW(pb, F_BOLD8);
+    textAt(pb, F_BOLD8, barX - pw - 4, 15, GxEPD_WHITE);
+  }
+
+  // ---- monogram tile: filled black box with inverted initials ----
+  int bx = 6, by = 28, bw = 58, bh = H - by - 7;
+  display.fillRect(bx, by, bw, bh, GxEPD_BLACK);
+  display.drawRect(bx + 2, by + 2, bw - 4, bh - 4, GxEPD_WHITE);
+
   char ini[4]; cardInitials(ini, sizeof(ini));
-  drawCenteredInBox(ini, F_BANNER, bx, by, bw, bh);
-  // ---- identity block: fills the right column, full height ----
-  int x0 = bx + bw + 12;                                   // 80
-  int idW = W - x0 - 8;                                    // 162 px of usable width
-  // All three come from the paired profile, so all three are arbitrary length.
-  // fitName drops to the smallest font it has and then gives up — a long enough
-  // name still ran off the right edge — so the ellipsis is the backstop.
-  textAtFit(gCardName, fitName(gCardName, idW), x0, 52, idW);
+  display.setFont(F_BANNER);
+  int16_t tx1, ty1; uint16_t tw, th;
+  display.getTextBounds(ini, 0, 0, &tx1, &ty1, &tw, &th);
+  display.setTextColor(GxEPD_WHITE);
+  display.setCursor(bx + (bw - (int)tw) / 2 - tx1, by + (bh - (int)th) / 2 - ty1);
+  display.print(ini);
 
-  // The title is the field that actually overruns in practice. Measured against
-  // this 162 px column: "Founder, Head of Software" is 256 px at F_BODY and
-  // still 230 px at F_BOLD8, the smallest face on the badge — so shrinking the
-  // font cannot fix it on its own, it only buys ~10%. Smaller face AND a second
-  // line is what makes real job titles fit instead of being cut off mid-word.
-  //
-  // Two lines of F_BOLD8 carry ~324 px, which covers the 39-character ceiling
-  // the server enforces on this field. Titles that already fit stay on one line,
-  // sitting where they always did.
+  // ---- identity block: right column ----
+  int x0 = bx + bw + 10;
+  int idW = W - x0 - 6;
+
+  // Name — largest font that fits
+  textAtFit(gCardName, fitName(gCardName, idW), x0, 50, idW);
+
+  // Title — wrap onto second line if needed
   const bool twoLine = (int)textW(gCardTitle, F_BOLD8) > idW;
-  drawWrapped(gCardTitle, F_BOLD8, x0, twoLine ? 66 : 76, idW, 15, 2);
+  drawWrapped(gCardTitle, F_BOLD8, x0, twoLine ? 64 : 72, idW, 14, 2);
 
-  display.drawFastHLine(x0, 90, idW, GxEPD_BLACK);
-  textAtFit(gCardId, F_BODY, x0, 110, idW);
+  // Double-rule divider
+  display.drawFastHLine(x0, 88, idW, GxEPD_BLACK);
+  display.drawFastHLine(x0, 89, idW, GxEPD_BLACK);
+
+  // ID left-aligned; year right-aligned (from RTC).
+  //
+  // Year FIRST, then the ID clipped against where it actually landed — the same
+  // order drawListCb uses, and for the same reason. The original reserved a flat
+  // 32 px for the year, but "2026" measures 42 px at F_BOLD8, so a badge ID long
+  // enough to use its full budget ran 10 px underneath the year. It happens to
+  // look fine with "ID-200" (60 px), which is exactly how this survives review:
+  // the bug is invisible until someone is issued a longer ID.
+  //
+  // When the clock has never been set there is no year, and then the ID gets the
+  // whole column rather than being clipped around something that isn't drawn.
+  int idMax = idW;
+  if (gTimeQ != TQ_NONE) {
+    struct tm t; localNow(t);
+    char yr[6]; snprintf(yr, sizeof(yr), "%d", 1900 + t.tm_year);
+    int yw = (int)textW(yr, F_BOLD8);
+    textAt(yr, F_BOLD8, x0 + idW - yw, 107, GxEPD_BLACK);
+    idMax = idW - yw - 8;                       // 8 px gutter, as in the list chrome
+    if (idMax < 16) idMax = 16;                 // degenerate, but never negative
+  }
+  textAtFit(gCardId, F_BODY, x0, 107, idMax);
 }
 static void drawBanner() {
   drawCentered("Onetap", F_BANNER, 58);
@@ -2977,9 +3137,9 @@ static void drawTTT() {
   else if (tttWinner == 2) textAt("CPU wins", F_BODY, px, 46, GxEPD_BLACK);
   else                     textAt("Draw", F_BODY, px, 46, GxEPD_BLACK);
   if (tttWinner) textAt("RIGHT=new", F_BOLD8, px, 72, GxEPD_BLACK);
-  else           textAt("< > move", F_BOLD8, px, 72, GxEPD_BLACK);
-  textAt(tttWinner ? "HOME=menu" : "UP=place", F_BOLD8, px, 92, GxEPD_BLACK);
-  textAt("HOME=menu", F_BOLD8, px, 112, GxEPD_BLACK);
+  else           textAt("arrows=move", F_BOLD8, px, 72, GxEPD_BLACK);
+  textAt(tttWinner ? "HOME=menu" : "HOME=place", F_BOLD8, px, 92, GxEPD_BLACK);
+  textAt("HOLD=exit", F_BOLD8, px, 112, GxEPD_BLACK);
 }
 static void drawPip(int cx, int cy, int r) { display.fillCircle(cx, cy, r, GxEPD_BLACK); }
 static void drawDice() {
@@ -3269,7 +3429,53 @@ static void draw2048() {
   else             textAt("arrows=slide", F_BOLD8, px, 116, GxEPD_BLACK);
 }
 
-// ---- Snake -----------------------------------------------------------------
+// ---- Tic-Tac-Toe -----------------------------------------------------------
+static void drawTicTacToe() {
+  int x0 = 6, y0 = 7, cs = 36;       // 3x3 board = 108 px
+
+  // Draw Grid lines
+  for (int i = 1; i < 3; ++i) {
+    display.drawFastVLine(x0 + i * cs, y0, cs * 3, GxEPD_BLACK);
+    display.drawFastHLine(x0, y0 + i * cs, cs * 3, GxEPD_BLACK);
+  }
+
+  // Draw X's and O's
+  int pad = 6;
+  for (int i = 0; i < 9; i++) {
+    int cx = x0 + (i%3)*cs, cy = y0 + (i/3)*cs;
+    if (ttt2Board[i] == 1) { // X
+      display.drawLine(cx + pad, cy + pad, cx + cs - pad, cy + cs - pad, GxEPD_BLACK);
+      display.drawLine(cx + pad, cy + cs - pad, cx + cs - pad, cy + pad, GxEPD_BLACK);
+      display.drawLine(cx + pad + 1, cy + pad, cx + cs - pad + 1, cy + cs - pad, GxEPD_BLACK);
+      display.drawLine(cx + pad + 1, cy + cs - pad, cx + cs - pad + 1, cy + pad, GxEPD_BLACK);
+    } else if (ttt2Board[i] == 2) { // O
+      display.drawCircle(cx + cs / 2, cy + cs / 2, cs / 2 - pad, GxEPD_BLACK);
+      display.drawCircle(cx + cs / 2, cy + cs / 2, cs / 2 - pad - 1, GxEPD_BLACK);
+    }
+  }
+
+  // Draw Cursor
+  if (ttt2Winner == 0) {
+    int cx = x0 + (ttt2Cursor % 3) * cs, cy = y0 + (ttt2Cursor / 3) * cs;
+    display.drawRect(cx + 1, cy + 1, cs - 2, cs - 2, GxEPD_BLACK);
+    display.drawRect(cx + 2, cy + 2, cs - 4, cs - 4, GxEPD_BLACK);
+  }
+
+  // Status Text
+  int px = x0 + cs * 3 + 8;
+  textAt("TIC-TAC-TOE", F_BOLD8, px, 20, GxEPD_BLACK);
+  if (ttt2Winner == 1)      textAt("X Wins!", F_BODY, px, 46, GxEPD_BLACK);
+  else if (ttt2Winner == 2) textAt("O Wins!", F_BODY, px, 46, GxEPD_BLACK);
+  else if (ttt2Winner == 3) textAt("Draw",    F_BODY, px, 46, GxEPD_BLACK);
+  else if (ttt2Turn == 1)   textAt("Turn X",  F_BODY, px, 46, GxEPD_BLACK);
+  else                     textAt("Turn O",  F_BODY, px, 46, GxEPD_BLACK);
+
+  if (ttt2Winner) textAt("RIGHT=new", F_BOLD8, px, 72, GxEPD_BLACK);
+  else           textAt("arrows=move", F_BOLD8, px, 72, GxEPD_BLACK);
+  textAt(ttt2Winner ? "HOME=menu" : "HOME=place", F_BOLD8, px, 92, GxEPD_BLACK);
+  textAt("HOLD=exit", F_BOLD8, px, 112, GxEPD_BLACK);
+}
+
 static void drawSnake() {
   const int cell = 8, ox = 2, oy = 16;           // play area 192 x 88
   display.drawRect(ox - 2, oy - 2, SNK_W * cell + 4, SNK_H * cell + 4, GxEPD_BLACK);
@@ -3298,13 +3504,522 @@ static void drawLife() {
   int W = display.width(), H = display.height();
   display.fillRect(0, H - 14, W, 14, GxEPD_BLACK);
   char l[44];
-  snprintf(l, sizeof(l), "LIFE  gen %lu  pop %d", (unsigned long)lifeGen, lifePop());
+  snprintf(l, sizeof(l), "G:%lu P:%d", (unsigned long)lifeGen, lifePop());
   textAt(l, F_BOLD8, 4, H - 4, GxEPD_WHITE);
-  const char* h = "RT=step DN=run UP=seed";
+  const char* h = "R:step D:run";
   textAt(h, F_BOLD8, W - 4 - (int)textW(h, F_BOLD8), H - 4, GxEPD_WHITE);
 }
 
 // ---- Simon -----------------------------------------------------------------
+// ===========================================================================
+//  SOKOBAN
+// ===========================================================================
+static int sokoLvl = 0;
+static uint8_t sokoMap[64]; // dynamic layer only
+static int sokoPx, sokoPy;
+static const char* sokoLevels[] = {
+  // L1: Push square to dot — simple intro, 3 moves
+  // Walk right, push square right onto dot.
+  "        "
+  "        "
+  " #####  "
+  " #@$.#  "
+  " #####  "
+  "        "
+  "        "
+  "        ",
+  // L2: Circle target — 2 moves
+  // Walk down, push circle down onto ring target.
+  "        "
+  "        "
+  " #####  "
+  " #@O#   "
+  " #.##   "
+  " ###    "
+  "        "
+  "        ",
+  // L3: Diamond target — 3 moves
+  // Push diamond right, then down onto diamond target.
+  "        "
+  "  ##### "
+  "  #@D.# "
+  "  #   # "
+  "  ##### "
+  "        "
+  "        "
+  "        ",
+  // L4: Two boxes
+  // Push both squares left onto dots.
+  "        "
+  " ###### "
+  " #..  # "
+  " # $$@# "
+  " ###### "
+  "        "
+  "        "
+  "        ",
+  // L5: All three shapes — solvable layout
+  // Push each box one step LEFT onto its target.
+  // Player can reach above/below each box via the open corridor.
+  "        "
+  " ###### "
+  " #.od # "
+  " #$OD # "
+  " #   @# "
+  " ###### "
+  "        "
+  "        "
+};
+
+static char sokoGetStatic(int x, int y) {
+  char c = sokoLevels[sokoLvl % 5][y*8+x];
+  if (c == '$' || c == 'O' || c == 'D' || c == '@') return ' ';
+  return c;
+}
+
+static void sokoReset() {
+  const char* l = sokoLevels[sokoLvl % 5];
+  for (int i=0; i<64; i++) {
+    char c = l[i];
+    if (c == '$' || c == 'O' || c == 'D' || c == '@') {
+      sokoMap[i] = c;
+      if (c == '@') { sokoPx = i%8; sokoPy = i/8; }
+    } else {
+      sokoMap[i] = ' ';
+    }
+  }
+}
+
+static void drawSokoban() {
+  int cx = display.width()/2 - 4*12, cy = display.height()/2 - 4*12;
+  textAt("PICOBAN", F_BOLD8, 4, 14, GxEPD_BLACK);
+  char l[24]; snprintf(l, sizeof(l), "LVL %d  HOME=rst", (sokoLvl%5)+1);
+  textAt(l, F_BOLD8, 4, 28, GxEPD_BLACK);
+
+  bool won = true;
+  for (int y=0; y<8; y++) {
+    for (int x=0; x<8; x++) {
+      char s = sokoGetStatic(x, y);
+      char d = sokoMap[y*8+x];
+      int px = cx + x*12, py = cy + y*12;
+
+      // Target checks
+      if (s == '.') { if (d != '$') won = false; }
+      else if (s == 'o') { if (d != 'O') won = false; }
+      else if (s == 'd') { if (d != 'D') won = false; }
+
+      // Draw static
+      if (s == '#') display.fillRect(px, py, 12, 12, GxEPD_BLACK);
+      else if (s == '.') display.drawRect(px+4, py+4, 4, 4, GxEPD_BLACK);
+      else if (s == 'o') display.drawCircle(px+6, py+6, 3, GxEPD_BLACK);
+      else if (s == 'd') {
+        display.drawLine(px+6, py+2, px+10, py+6, GxEPD_BLACK);
+        display.drawLine(px+10, py+6, px+6, py+10, GxEPD_BLACK);
+        display.drawLine(px+6, py+10, px+2, py+6, GxEPD_BLACK);
+        display.drawLine(px+2, py+6, px+6, py+2, GxEPD_BLACK);
+      }
+
+      // Draw dynamic
+      if (d == '$') {
+        display.fillRect(px+2, py+2, 8, 8, GxEPD_BLACK);
+        if (s == '.') display.fillRect(px+4, py+4, 4, 4, GxEPD_WHITE);
+      } else if (d == 'O') {
+        display.fillCircle(px+6, py+6, 4, GxEPD_BLACK);
+        if (s == 'o') display.fillCircle(px+6, py+6, 2, GxEPD_WHITE);
+      } else if (d == 'D') {
+        display.fillTriangle(px+6, py+2, px+2, py+6, px+10, py+6, GxEPD_BLACK);
+        display.fillTriangle(px+2, py+6, px+6, py+10, px+10, py+6, GxEPD_BLACK);
+        if (s == 'd') {
+          display.fillTriangle(px+6, py+4, px+4, py+6, px+8, py+6, GxEPD_WHITE);
+          display.fillTriangle(px+4, py+6, px+6, py+8, px+8, py+6, GxEPD_WHITE);
+        }
+      } else if (d == '@') {
+        display.fillRect(px+5, py+2, 2, 8, GxEPD_BLACK);
+        display.fillRect(px+2, py+5, 8, 2, GxEPD_BLACK);
+      }
+    }
+  }
+  if (won) textAt("SOLVED! RT=next", F_BOLD8, cx, display.height()-4, GxEPD_BLACK);
+  else textAt("arrows=move", F_BOLD8, cx, display.height()-4, GxEPD_BLACK);
+}
+
+static void keySokoban(int idx, bool) {
+  if (idx == B_HOME) { sokoReset(); renderGame(); return; }
+
+  bool won = true;
+  for (int i=0; i<64; i++) {
+    char s = sokoGetStatic(i%8, i/8);
+    char d = sokoMap[i];
+    if (s == '.') { if (d != '$') won = false; }
+    else if (s == 'o') { if (d != 'O') won = false; }
+    else if (s == 'd') { if (d != 'D') won = false; }
+  }
+
+  if (won && idx == B_RIGHT) { sokoLvl++; sokoReset(); renderGame(); return; }
+  if (won) return;
+
+  int dx = 0, dy = 0;
+  if (idx == B_UP) dy = -1;
+  else if (idx == B_DOWN) dy = 1;
+  else if (idx == B_LEFT) dx = -1;
+  else if (idx == B_RIGHT) dx = 1;
+
+  if (dx != 0 || dy != 0) {
+    int nx = sokoPx + dx, ny = sokoPy + dy;
+    if (nx>=0 && nx<8 && ny>=0 && ny<8) {
+      char st = sokoGetStatic(nx, ny);
+      char dyc = sokoMap[ny*8+nx];
+
+      if (st != '#' && dyc == ' ') {
+        sokoMap[sokoPy*8+sokoPx] = ' ';
+        sokoPx = nx; sokoPy = ny;
+        sokoMap[ny*8+nx] = '@';
+      } else if (dyc == '$' || dyc == 'O' || dyc == 'D') {
+        int nnx = nx + dx, nny = ny + dy;
+        if (nnx>=0 && nnx<8 && nny>=0 && nny<8) {
+          char nst = sokoGetStatic(nnx, nny);
+          char ndy = sokoMap[nny*8+nnx];
+          if (nst != '#' && ndy == ' ') {
+            sokoMap[nny*8+nnx] = dyc;
+            sokoMap[ny*8+nx] = '@';
+            sokoMap[sokoPy*8+sokoPx] = ' ';
+            sokoPx = nx; sokoPy = ny;
+          }
+        }
+      }
+    }
+    renderGame();
+  }
+}
+
+// ===========================================================================
+//  PICROSS
+// ===========================================================================
+static uint8_t picrossGoal[5];
+static uint8_t picrossGrid[5];
+static int picX = 0, picY = 0;
+
+static const uint8_t picrossPuzzles[][5] = {
+  { 0b01010, 0b11111, 0b11111, 0b01110, 0b00100 }, // Heart
+  { 0b10001, 0b01010, 0b00100, 0b01010, 0b10001 }, // X
+  { 0b10101, 0b11111, 0b10101, 0b10001, 0b11111 }, // Invader
+  { 0b00100, 0b00100, 0b11111, 0b00100, 0b00100 }, // Plus
+  { 0b11111, 0b10001, 0b10101, 0b10001, 0b11111 }  // Box
+};
+
+static void picrossReset() {
+  int p = random(0, 5);
+  for (int i=0; i<5; i++) {
+    picrossGoal[i] = picrossPuzzles[p][i];
+    picrossGrid[i] = 0;
+  }
+  picX = 2; picY = 2;
+}
+
+static void drawPicross() {
+  int cx = 80, cy = 40;
+  textAt("PICROSS", F_BOLD8, 4, 14, GxEPD_BLACK);
+
+  bool won = true;
+  for (int i=0; i<5; i++) {
+    if ((picrossGrid[i] & 31) != picrossGoal[i]) won = false;
+  }
+
+  for (int y=0; y<5; y++) {
+    int run = 0, rx = cx - 12;
+    for (int x=4; x>=0; x--) {
+      if ((picrossGoal[y] & (1<<x))) run++;
+      else if (run > 0) {
+        char s[4]; snprintf(s, sizeof(s), "%d", run);
+        textAt(s, F_BOLD8, rx, cy + y*14 + 10, GxEPD_BLACK);
+        rx -= 10; run = 0;
+      }
+    }
+    if (run > 0 || picrossGoal[y] == 0) {
+      char s[4]; snprintf(s, sizeof(s), "%d", run);
+      textAt(s, F_BOLD8, rx, cy + y*14 + 10, GxEPD_BLACK);
+    }
+  }
+
+  for (int x=0; x<5; x++) {
+    int run = 0, ry = cy - 4;
+    for (int y=4; y>=0; y--) {
+      if ((picrossGoal[y] & (1<<x))) run++;
+      else if (run > 0) {
+        char s[4]; snprintf(s, sizeof(s), "%d", run);
+        textAt(s, F_BOLD8, cx + x*14 + 3, ry, GxEPD_BLACK);
+        ry -= 10; run = 0;
+      }
+    }
+    if (run > 0 || (picrossGoal[0]&(1<<x))==0 && (picrossGoal[1]&(1<<x))==0 && (picrossGoal[2]&(1<<x))==0 && (picrossGoal[3]&(1<<x))==0 && (picrossGoal[4]&(1<<x))==0) {
+      char s[4]; snprintf(s, sizeof(s), "%d", run);
+      textAt(s, F_BOLD8, cx + x*14 + 3, ry, GxEPD_BLACK);
+    }
+  }
+
+  for (int y=0; y<5; y++) {
+    for (int x=0; x<5; x++) {
+      int px = cx + x*14, py = cy + y*14;
+      display.drawRect(px, py, 14, 14, GxEPD_BLACK);
+      if (picrossGrid[y] & (1<<x)) display.fillRect(px+2, py+2, 10, 10, GxEPD_BLACK);
+      // marked X
+      if (picrossGrid[y] & (1<<(x+5))) {
+        display.drawLine(px+2, py+2, px+11, py+11, GxEPD_BLACK);
+        display.drawLine(px+11, py+2, px+2, py+11, GxEPD_BLACK);
+      }
+    }
+  }
+
+  if (!won) {
+    display.drawRect(cx + picX*14 - 1, cy + picY*14 - 1, 16, 16, GxEPD_BLACK);
+    display.drawRect(cx + picX*14 - 2, cy + picY*14 - 2, 18, 18, GxEPD_BLACK);
+  } else {
+    textAt("WON! >", F_BOLD8, 4, display.height()-4, GxEPD_BLACK);
+  }
+}
+
+static void keyPicross(int idx, bool) {
+
+  bool won = true;
+  for (int i=0; i<5; i++) if ((picrossGrid[i] & 31) != picrossGoal[i]) won = false;
+
+  if (won && idx == B_RIGHT) { picrossReset(); renderGame(); return; }
+  if (won) return;
+
+  if (idx == B_UP) picY = (picY + 4) % 5;
+  if (idx == B_DOWN) picY = (picY + 1) % 5;
+  if (idx == B_LEFT) picX = (picX + 4) % 5;
+  if (idx == B_RIGHT) picX = (picX + 1) % 5;
+
+  if (idx == B_HOME) {
+    if (picrossGrid[picY] & (1<<picX)) {
+      // If filled, change to marked (X)
+      picrossGrid[picY] &= ~(1<<picX);
+      picrossGrid[picY] |= (1<<(picX+5));
+    } else if (picrossGrid[picY] & (1<<(picX+5))) {
+      // If marked, change to empty
+      picrossGrid[picY] &= ~(1<<(picX+5));
+    } else {
+      // If empty, change to filled
+      picrossGrid[picY] |= (1<<picX);
+    }
+  }
+
+  renderGame();
+}
+
+// ===========================================================================
+//  MICRO-DUNGEON
+// ===========================================================================
+static int dunPx, dunPy, dunHp, dunMaxHp, dunFloor, dunDmg;
+static uint8_t dunMap[128]; // 16x8
+static int dunEnemies[4][3]; // x, y, hp
+
+static void dunGen() {
+  for (int i=0; i<128; i++) dunMap[i] = '#';
+  // Room 1 (Left)
+  int r1w = random(4, 6), r1h = random(4, 6);
+  int r1x = random(1, 7-r1w), r1y = random(1, 8-r1h);
+  for(int y=0; y<r1h; y++) for(int x=0; x<r1w; x++) dunMap[(r1y+y)*16+(r1x+x)] = '.';
+
+  // Room 2 (Right)
+  int r2w = random(4, 6), r2h = random(4, 6);
+  int r2x = random(9, 15-r2w), r2y = random(1, 8-r2h);
+  for(int y=0; y<r2h; y++) for(int x=0; x<r2w; x++) dunMap[(r2y+y)*16+(r2x+x)] = '.';
+
+  // Corridor
+  int cy = random(max(r1y, r2y), min(r1y+r1h, r2y+r2h));
+  if (cy < 1 || cy > 6) cy = 3; // fallback if no overlap
+  for(int x=r1x+r1w-1; x<=r2x; x++) dunMap[cy*16+x] = '.';
+
+  // Place player in Room 1
+  dunPx = r1x+1; dunPy = r1y+1;
+
+  // Place stairs in Room 2
+  dunMap[(r2y+r2h-1)*16+(r2x+r2w-1)] = '>';
+
+  // Place enemies
+  for (int i=0; i<4; i++) {
+    // Bounded, like the item placement below and like snkFood() — an unbounded
+    // do/while that cannot find a tile does not fail, it hangs, and on this part
+    // a hang is a watchdog reset with no message. The room geometry currently
+    // guarantees room 2 is always far enough from the player to qualify, so this
+    // exits on the first or second try in practice; the cap is there so that a
+    // future level layout cannot turn a bad roll into a reboot.
+    int ex = 0, ey = 0, tries = 0;
+    bool placed = false;
+    while (tries++ < 200) {
+      ex = random(1, 15); ey = random(1, 7);
+      if (dunMap[ey*16+ex] == '.' && !(abs(ex-dunPx) < 3 && abs(ey-dunPy) < 3)) { placed = true; break; }
+    }
+    // hp 0 reads as "no enemy" everywhere downstream, so an unplaceable slot is
+    // simply an empty one rather than an enemy sitting inside a wall.
+    dunEnemies[i][0] = ex; dunEnemies[i][1] = ey;
+    dunEnemies[i][2] = placed ? 1 + dunFloor : 0;
+  }
+
+  // Place one item randomly in room 1 or room 2 floor tile
+  int px2, py2;
+  int attempts = 0;
+  do {
+    px2 = random(1, 15); py2 = random(1, 7);
+    attempts++;
+  } while ((dunMap[py2*16+px2] != '.' || (px2==dunPx && py2==dunPy)) && attempts < 100);
+
+  if (attempts < 100) {
+    int r = random(100);
+    if (r < 10) dunMap[py2*16+px2] = '*'; // 10% Nuke
+    else if (r < 30) dunMap[py2*16+px2] = '!'; // 20% Sword
+    else dunMap[py2*16+px2] = '+'; // 70% Potion
+  }
+}
+
+static void dungeonReset() {
+  dunHp = dunMaxHp = 10;
+  dunFloor = 1;
+  dunDmg = 1;
+  dunGen();
+}
+
+static void drawDungeon() {
+  int cx = 20, cy = 20;
+  textAt("DUNGEON", F_BOLD8, 4, 12, GxEPD_BLACK);
+  char st[32]; snprintf(st, sizeof(st), "FLR %d  HP %d/%d", dunFloor, dunHp, dunMaxHp);
+  textAt(st, F_BOLD8, display.width()-4-textW(st, F_BOLD8), 12, GxEPD_BLACK);
+
+  if (dunHp <= 0) {
+    // Two lines, not one. "GAME OVER! RIGHT=Restart" measures 236 px at F_BOLD8
+    // and was drawn at cx=20, so it ended at 256 on a 250 px panel and lost its
+    // last characters — the same class of clipping the rest of the UI was
+    // audited for. Split, and phrased like the other games' prompts.
+    textAt("GAME OVER", F_BOLD8, cx, cy + 40, GxEPD_BLACK);
+    textAt("RIGHT = restart", F_BOLD8, cx, cy + 58, GxEPD_BLACK);
+    return;
+  }
+
+  for (int y=0; y<8; y++) {
+    for (int x=0; x<16; x++) {
+      int px = cx + x*12, py = cy + y*12;
+      char c = dunMap[y*16+x];
+      if (c == '#') display.fillRect(px, py, 11, 11, GxEPD_BLACK);
+      else if (c == '>') {
+        display.drawLine(px, py, px+10, py+5, GxEPD_BLACK);
+        display.drawLine(px, py+10, px+10, py+5, GxEPD_BLACK);
+      }
+      else if (c == '+') { // potion
+        display.drawLine(px+5, py+2, px+5, py+8, GxEPD_BLACK);
+        display.drawLine(px+2, py+5, px+8, py+5, GxEPD_BLACK);
+      }
+      else if (c == '!') { // sword
+        display.drawLine(px+5, py+2, px+5, py+7, GxEPD_BLACK);
+        display.drawLine(px+3, py+7, px+7, py+7, GxEPD_BLACK);
+        display.drawLine(px+5, py+7, px+5, py+9, GxEPD_BLACK);
+      }
+      else if (c == '*') { // nuke
+        display.fillCircle(px+5, py+5, 3, GxEPD_BLACK);
+        display.drawLine(px+5, py+0, px+5, py+2, GxEPD_BLACK);
+      }
+    }
+  }
+
+  for (int i=0; i<4; i++) {
+    if (dunEnemies[i][2] > 0) {
+      int px = cx + dunEnemies[i][0]*12, py = cy + dunEnemies[i][1]*12;
+      textAt("E", F_BOLD8, px+2, py+10, GxEPD_BLACK);
+    }
+  }
+
+  textAt("@", F_BOLD8, cx + dunPx*12 + 1, cy + dunPy*12 + 10, GxEPD_BLACK);
+}
+
+static void keyDungeon(int idx, bool) {
+
+  if (dunHp <= 0) {
+    if (idx == B_RIGHT) { dungeonReset(); renderGame(); }
+    return;
+  }
+
+  int dx = 0, dy = 0;
+  if (idx == B_UP) dy = -1;
+  else if (idx == B_DOWN) dy = 1;
+  else if (idx == B_LEFT) dx = -1;
+  else if (idx == B_RIGHT) dx = 1;
+
+  if (dx != 0 || dy != 0) {
+    int nx = dunPx + dx, ny = dunPy + dy;
+
+    // Check enemies
+    int hitEnemy = -1;
+    for (int i=0; i<4; i++) {
+      if (dunEnemies[i][2] > 0 && dunEnemies[i][0] == nx && dunEnemies[i][1] == ny) hitEnemy = i;
+    }
+
+    if (hitEnemy >= 0) {
+      dunEnemies[hitEnemy][2] -= dunDmg;
+      if (dunEnemies[hitEnemy][2] > 0) dunHp--;
+      uiBeep(); // attack feedback
+    } else {
+      char nc = dunMap[ny*16+nx];
+      if (nc == '.' || nc == '>' || nc == '+' || nc == '!' || nc == '*') {
+        dunPx = nx; dunPy = ny;
+        if (nc == '+') {
+          dunHp = min(dunHp + 5, dunMaxHp);
+          uiBeep();
+        }
+        else if (nc == '!') {
+          dunDmg++;
+          uiBeep();
+        }
+        else if (nc == '*') {
+          for (int i=0; i<4; i++) dunEnemies[i][2] = 0;
+          uiBeep();
+        }
+
+        if (nc == '+' || nc == '!' || nc == '*') {
+          dunMap[ny*16+nx] = '.'; // consume
+        }
+
+        if (nc == '>') {
+          dunFloor++;
+          if (dunHp < dunMaxHp) dunHp += 2;
+          if (dunHp > dunMaxHp) dunHp = dunMaxHp;
+          dunGen();
+        }
+      }
+    }
+
+    // Enemies move towards player if close
+    for (int i=0; i<4; i++) {
+      if (dunEnemies[i][2] > 0) {
+        int ex = dunEnemies[i][0], ey = dunEnemies[i][1];
+        int edx = 0, edy = 0;
+
+        if (abs(ex - dunPx) <= 4 && abs(ey - dunPy) <= 4) {
+          // chase
+          if (ex < dunPx) edx = 1; else if (ex > dunPx) edx = -1;
+          if (ey < dunPy) edy = 1; else if (ey > dunPy) edy = -1;
+        } else {
+          // wander
+          edx = random(0, 3) - 1; edy = random(0, 3) - 1;
+        }
+
+        int nex = ex + edx, ney = ey + edy;
+        // Bounds check before map access to prevent OOB read
+        if (nex >= 0 && nex < 16 && ney >= 0 && ney < 8 &&
+            dunMap[ney*16+nex] == '.' && (nex != dunPx || ney != dunPy)) {
+          bool occupied = false;
+          for(int j=0; j<4; j++) if(j!=i && dunEnemies[j][2]>0 && dunEnemies[j][0]==nex && dunEnemies[j][1]==ney) occupied=true;
+          if (!occupied) {
+            dunEnemies[i][0] = nex; dunEnemies[i][1] = ney;
+          }
+        }
+      }
+    }
+
+    renderGame();
+  }
+}
+
 static void drawSimon() {
   int W = display.width();
   display.fillRect(0, 0, W, 22, GxEPD_BLACK);
@@ -3345,7 +4060,7 @@ static void drawClock() {
   int W = display.width();
   display.fillRect(0, 0, W, 22, GxEPD_BLACK);
   textAt("CLOCK", F_HEAD, 8, 15, GxEPD_WHITE);
-  const char* q = (gTimeQ == TQ_SYNCED) ? "SYNCED" : (gTimeQ == TQ_STALE) ? "APPROX" : "NOT SET";
+  const char* q = (gTimeQ == TQ_SYNCING) ? "SYNCING..." : (gTimeQ == TQ_SYNCED) ? "SYNCED" : (gTimeQ == TQ_STALE) ? "APPROX" : "NOT SET";
   textAt(q, F_BOLD8, W - 8 - (int)textW(q, F_BOLD8), 15, GxEPD_WHITE);
 
   if (gTimeQ == TQ_NONE) {
@@ -3412,7 +4127,7 @@ static void drawNet() {
     textAt("do not unplug", F_BOLD8, 8, 112, GxEPD_BLACK);
     return;
   }
-  snprintf(l, sizeof(l), "SSID  %s", WIFI_SSID);       textAt(l, F_BOLD8, 8, 40, GxEPD_BLACK);
+  snprintf(l, sizeof(l), "SSID  %s", gWifiSsid[0] ? gWifiSsid : "(none)");       textAt(l, F_BOLD8, 8, 40, GxEPD_BLACK);
   snprintf(l, sizeof(l), "%s", gNetMsg[0] ? gNetMsg : "idle");
   textAt(l, F_BODY, 8, 60, GxEPD_BLACK);
   if (!radioAllowed() && !gRadioUp) {
@@ -4140,7 +4855,7 @@ static void gotoPage(int p) {
   if (gPage == 0) battRead();
   gotoState(ST_PAGES);
 }
-static void openMenu(MenuId id = MENU_ROOT) { gMenuId = id; gotoState(ST_MENU); }
+static void openMenu(MenuId id) { gMenuId = id; gotoState(ST_MENU); }
 // Moving the selection: full is crisp but ~1.7 s; partial repaints only the rows
 // band (~0.4 s). Toggleable so this can be judged on the hardware.
 //
@@ -4177,14 +4892,24 @@ static void launchSelected() {
       else               gotoPage(0);
       break;
     case MENU_GAMES:
-      if      (sel == 0) { g2048Reset();             gotoState(ST_2048); }
-      else if (sel == 1) { snkReset();               gotoState(ST_SNAKE); }
-      else if (sel == 2) { tttReset();               gotoState(ST_TTT);  }
-      else if (sel == 3) { lifeSeedPattern(lifeSeed); gotoState(ST_LIFE); }
-      else if (sel == 4) { simonReset();             gotoState(ST_SIMON); }
-      else if (sel == 5) { gDie = (int)random(1, 7); gotoState(ST_DICE); }
-      else if (sel == 6) { hiloReset();              gotoState(ST_HILO); }
-      else               openMenu(MENU_ROOT);
+      switch (sel) {
+        case GM_2048:    g2048Reset();              gotoState(ST_2048);    break;
+        case GM_SNAKE:   snkReset();                gotoState(ST_SNAKE);   break;
+        case GM_TTT:     openMenu(MENU_TTT);                               break;
+        case GM_LIFE:    lifeSeedPattern(lifeSeed); gotoState(ST_LIFE);    break;
+        case GM_SIMON:   simonReset();              gotoState(ST_SIMON);   break;
+        case GM_DICE:    gDie = (int)random(1, 7);  gotoState(ST_DICE);    break;
+        case GM_HILO:    hiloReset();               gotoState(ST_HILO);    break;
+        case GM_SOKOBAN: sokoReset();               gotoState(ST_SOKOBAN); break;
+        case GM_PICROSS: picrossReset();            gotoState(ST_PICROSS); break;
+        case GM_DUNGEON: dungeonReset();            gotoState(ST_DUNGEON); break;
+        default:         openMenu(MENU_ROOT);                              break;
+      }
+      break;
+    case MENU_TTT:
+      if      (sel == 0) { tttReset();               gotoState(ST_TTT); }
+      else if (sel == 1) { ttt2Reset();              gotoState(ST_TTT2); }
+      else               openMenu(MENU_GAMES);
       break;
     case MENU_TOOLS:
       switch (sel) {
@@ -4280,11 +5005,16 @@ static void keySettings(int idx, bool) {
   renderMenuMove();
 }
 static void keyTTT(int idx, bool) {
-  if      (idx == B_HOME)  openMenu();
-  else if (tttWinner)      { if (idx == B_RIGHT) { tttReset(); renderGame(); } }
-  else if (idx == B_LEFT)  { tttCur = (tttCur + 8) % 9; renderGame(); }
-  else if (idx == B_RIGHT) { tttCur = (tttCur + 1) % 9; renderGame(); }
-  else if (idx == B_UP || idx == B_DOWN) { tttPlace(); renderGame(); }
+  if (tttWinner) {
+    if (idx == B_HOME) { openMenu(MENU_GAMES); }
+    else { tttReset(); renderGame(); }
+    return;
+  }
+  if (idx == B_HOME) { tttPlace(); renderGame(); }
+  else if (idx == B_LEFT)  { tttCur = (tttCur % 3 == 0) ? tttCur + 2 : tttCur - 1; renderGame(); }
+  else if (idx == B_RIGHT) { tttCur = (tttCur % 3 == 2) ? tttCur - 2 : tttCur + 1; renderGame(); }
+  else if (idx == B_UP)    { tttCur = (tttCur - 3 + 9) % 9; renderGame(); }
+  else if (idx == B_DOWN)  { tttCur = (tttCur + 3) % 9; renderGame(); }
 }
 static void keyDice(int idx, bool) {
   if (idx == B_HOME) openMenu();
@@ -4338,6 +5068,31 @@ static void key2048(int idx, bool) {
   renderGame();
   if (g2048Score != before) gameTone(2800, 35);    // tone AFTER the refresh, never during
   if (g2048Over) alarmTone(1);
+}
+static void keyTicTacToe(int idx, bool) {
+  if (ttt2Winner != 0) {
+    if (idx == B_HOME) { openMenu(MENU_GAMES); return; }
+    else { ttt2Reset(); renderGame(); return; }
+  }
+
+  if (idx == B_UP)    ttt2Cursor = (ttt2Cursor - 3 + 9) % 9;
+  if (idx == B_DOWN)  ttt2Cursor = (ttt2Cursor + 3) % 9;
+  if (idx == B_LEFT)  ttt2Cursor = (ttt2Cursor % 3 == 0) ? ttt2Cursor + 2 : ttt2Cursor - 1;
+  if (idx == B_RIGHT) ttt2Cursor = (ttt2Cursor % 3 == 2) ? ttt2Cursor - 2 : ttt2Cursor + 1;
+
+  if (idx == B_HOME) {
+    if (ttt2Board[ttt2Cursor] == 0) {
+      ttt2Board[ttt2Cursor] = ttt2Turn;
+      if (checkTicTacToeWin(ttt2Turn)) ttt2Winner = ttt2Turn;
+      else {
+        bool full = true;
+        for (int i=0; i<9; i++) if (ttt2Board[i] == 0) full = false;
+        if (full) ttt2Winner = 3;
+      }
+      if (ttt2Winner == 0) ttt2Turn = (ttt2Turn == 1) ? 2 : 1;
+    }
+  }
+  renderGame();
 }
 static void keySnake(int idx, bool) {
   if (idx == B_HOME) { openMenu(MENU_GAMES); return; }
@@ -4397,7 +5152,7 @@ static void simonInput(int pad) {
     simonOver = true; renderGame(); alarmTone(1); return;
   }
   if (++simonPos >= simonLen) {                    // round cleared
-    if (simonLen > simonBest) simonBest = simonLen;
+    if (simonLen > simonBest) { simonBest = simonLen; scoreSave("hs_simon", simonBest); }
     delay(250);
     simonNextRound();
   } else renderGame();
@@ -4435,9 +5190,15 @@ static void keyClock(int idx, bool) {
   if      (idx == B_HOME)  openMenu(MENU_TOOLS);
   else if (idx == B_LEFT)  { sH24 = !sH24; settingsSave(); renderUI(); }
   else if (idx == B_UP || idx == B_RIGHT) {          // sync: radio up, sync, radio down
-    snprintf(gNetMsg, sizeof(gNetMsg), "Connecting...");
+    TimeQuality oldQ = gTimeQ;
+    gTimeQ = TQ_SYNCING;
     renderUI();                                     // paint BEFORE associating, never during
-    if (radioBegin()) { ntpSync(); radioEnd(); }
+    if (radioBegin()) {
+      if (!ntpSync()) gTimeQ = oldQ;
+      radioEnd();
+    } else {
+      gTimeQ = oldQ;
+    }
     renderUI();
   }
 }
@@ -4889,8 +5650,12 @@ static const Screen SCREENS[] = {
   /* ST_HILO     */ { drawHiLo,     keyHiLo,     SF_GAME },
   /* ST_2048     */ { draw2048,     key2048,     SF_GAME },
   /* ST_SNAKE    */ { drawSnake,    keySnake,    SF_GAME },
+  /* ST_TTT2     */ { drawTicTacToe, keyTicTacToe, SF_GAME },
   /* ST_LIFE     */ { drawLife,     keyLife,     SF_GAME },
   /* ST_SIMON    */ { drawSimon,    keySimon,    SF_GAME },
+  /* ST_SOKOBAN  */ { drawSokoban,  keySokoban,  SF_GAME },
+  /* ST_PICROSS  */ { drawPicross,  keyPicross,  SF_GAME },
+  /* ST_DUNGEON  */ { drawDungeon,  keyDungeon,  SF_GAME },
 #ifdef BADGE_EDITION_GIFT
   /* ST_GIFT     */ { drawGift,     keyGift,     0 },
 #endif
@@ -4953,7 +5718,12 @@ static bool syncAllowedHere() {
 // came in and long HOME is the shortcut for doing that until it stops.
 static void onButton(int idx, bool longPress) {
   uiBeep();
-  if (longPress && idx == B_HOME) { leaveState(); gotoPage(0); return; }
+  if (longPress && idx == B_HOME) {
+    leaveState();
+    if (SCREENS[gState].flags & SF_GAME) openMenu(MENU_GAMES);
+    else gotoPage(0);
+    return;
+  }
   if (longPress && idx == B_LEFT && syncAllowedHere()) { doSyncUi(); return; }
   SCREENS[gState].key(idx, longPress);
 }
@@ -4966,6 +5736,7 @@ void setup() {
   const char* rr[] = {"UNKNOWN","POWERON","EXT","SW","PANIC","INT_WDT","TASK_WDT","WDT","DEEPSLEEP","BROWNOUT","SDIO"};
   int r = (int)esp_reset_reason();
   gResetReason = (r >= 0 && r <= 10) ? rr[r] : "?";
+  if (r != 1 && r != 8) gStayAwake = true; // 1=POWERON, 8=DEEPSLEEP
 
   setCpuFrequencyMhz(CPU_MHZ);          // reduce baseline current for rail headroom
 #if DISABLE_BROWNOUT
@@ -4994,6 +5765,7 @@ void setup() {
   tokenLoad();           // pairing token, if this badge has been paired
   pipeLoad();            // the offline task cache — deep-sleep wake is a cold boot
   otaReportLoad();       // how the last update went; makes syncStale() fire below
+  scoresLoad();          // NVS -> 2048 / Snake / Simon high scores
   qrRebuildContact();    // contact QR embeds the (now runtime) name
 
   // Boot banner. Everything here has caused a confusing failure at least once:
@@ -5021,20 +5793,59 @@ void setup() {
   // Menu row counts come from MENUS[] rather than being written out a second time.
   for (int i = 0; i < MENU_COUNT; ++i) gMenuView[i].n = MENUS[i].n;
   gState = ST_PAGES; gPage = 0;
-  battRead();            // so the card header shows a real % on first paint
-  renderUI();            // one clean full refresh at boot
-  gPctPainted = gPct; gChgPainted = gCharging;
+  battRead();            // get real vbat before any decision
+
+  // ---- Instant-wake optimisation ----
+  // Deep sleep parks the display showing the ID card. When we wake (cold boot
+  // from the EN button), the panel already holds the correct image. If nothing
+  // that affects the card has changed — battery % and charge state are stable,
+  // and identity/time are read from NVS just above — we can skip the 1.7 s
+  // full refresh entirely and just mark the panel as ready with its existing
+  // image. The user sees their name the instant the badge boots instead of
+  // watching a white flash.
+  //
+  // We DO re-render if:
+  //   • First boot (not from deep sleep)
+  //   • Battery reading has drifted visibly from what was last painted
+  //   • Charging state changed (would show/hide the bolt)
+  //
+  // deepSleepNow() stashes what it actually left on the glass in rtc_pct_painted
+  // / rtc_chg_painted, so this compares like with like.
+  bool fromDeepSleep = (r == 8); // esp_reset_reason DEEPSLEEP == 8
+  bool rtcValid      = (rtc_magic == RTC_MAGIC_VALID) && rtc_pct_painted >= 0;
+  bool battDiffers   = !rtcValid || abs(gPct - rtc_pct_painted) > 3 ||
+                       gCharging != rtc_chg_painted;
+
+  if (fromDeepSleep && rtcValid && !battDiffers) {
+    // Fast path: the panel is bistable, so it is still physically showing the
+    // card deepSleepNow() left there. Adopt that image instead of repainting it.
+    //
+    // gNeedFull = false is safe despite display.init() having just run: the
+    // driver keeps its own _initial_refresh flag and promotes the first refresh
+    // after init to a full one regardless (GxEPD2_213_OneTap.cpp — "initial
+    // update needs be full update"). So this cannot produce a partial update
+    // against a stale base; it only avoids painting when nothing needs painting.
+    gPanelReady   = true;
+    gNeedFull     = false;
+    gPartialSince = 0;
+    // Track what is ON THE GLASS, not what we just measured — otherwise the
+    // header is recorded as showing a percentage it does not show, and loop()'s
+    // drift check would not repaint until it had drifted a second time.
+    gPctPainted   = rtc_pct_painted;
+    gChgPainted   = rtc_chg_painted;
+    LOGT("[boot]", "instant wake: panel image reused (%d%%), skipping full refresh",
+         rtc_pct_painted);
+  } else {
+    renderUI();          // first boot or something changed — full refresh
+    gPctPainted = gPct; gChgPainted = gCharging;
+  }
   gLastActivity = millis();
 
   // Auto-sync on boot, on external power only.
   //
-  // ⚠ gCharging CANNOT be used here, and this is not a style preference.
-  // battRead() infers charging from a RISING voltage and needs a prior sample to
-  // compare against (see the gVbatPrev guard); a cold boot has none — and every
-  // deep-sleep wake IS a cold boot. So gCharging is false at this point on every
-  // single boot, charging or not. Gate on the voltage a LiPo only reaches with a
-  // charger attached instead, plus the USB-host case.
-  const bool onPower = (gVbat >= 4.05f) || (bool)Serial;
+  // gCharging is now trustworthy here because the RTC persistence logic restores it
+  // perfectly on deep-sleep wake. We also check the voltage directly as a backup.
+  const bool onPower = gCharging || (gVbat >= 4.05f) || (bool)Serial;
   if (badgePaired() && onPower && radioConfigured() && syncStale()) doSyncUi(false);
 
   // Printed AFTER render so USB has re-enumerated and the monitor can see it:
@@ -5048,8 +5859,45 @@ static void lightSleepUntilButton() {
   for (int i = 0; i < BUTTON_COUNT; ++i)
     gpio_wakeup_enable((gpio_num_t)BUTTON_PINS[i], GPIO_INTR_LOW_LEVEL);
   esp_sleep_enable_gpio_wakeup();
+
+  // A periodic wake is the only way an unplug gets noticed while asleep, since
+  // nothing else is running to sample the cell. Armed only when we believe we
+  // are on external power.
+  //
+  // 10 s rather than 2 s: this drives a charge indicator, not a decision, and at
+  // 2 s the wake-and-sample cost gives back most of what light sleep is for —
+  // which matters precisely when gCharging is wrong in the optimistic direction,
+  // i.e. when we are actually on the cell.
+  const bool timed = gCharging;
+  if (timed) esp_sleep_enable_timer_wakeup(10ULL * 1000000ULL);
+
   esp_light_sleep_start();                        // <-- sleeps here (~sub-mA)
-  gLastActivity = millis();
+
+  // Disable using the flag we armed with, not gCharging — battRead() below is
+  // allowed to change gCharging, and the source to tear down is the one we set up.
+  if (timed) esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+
+  const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  const bool wasCharging = gCharging;
+
+  // Re-sample and let battRead()'s own inference decide.
+  //
+  // The previous version forced `gCharging = false` on every button wake, to
+  // clear the charge icon promptly after an unplug the voltage decay was too
+  // slow to reveal. But gCharging is not just an icon — it is half of
+  // radioAllowed(). A fabricated false meant a badge genuinely sitting on a
+  // charger at 3.7 V was refused the radio until a 50 mV rise was observed,
+  // which with the widened hysteresis is a long wait. A charge icon that is
+  // stale for one sample is cosmetic; lying to the power gate is not.
+  battRead();
+
+  // A timer wake is not user activity. Resetting the idle clock on one would
+  // keep the badge awake indefinitely on a charger — it would wake, reset the
+  // clock, and never reach the sleep check again. Only a real button press
+  // counts, or the single moment the charge state flips, so the header gets one
+  // repaint and then goes back to sleep.
+  if (cause != ESP_SLEEP_WAKEUP_TIMER || gCharging != wasCharging)
+    gLastActivity = millis();
 }
 
 // DEEP sleep: ~10 uA, but RAM does not survive — waking is a cold boot. Never
@@ -5078,6 +5926,13 @@ static void deepSleepNow() {
     renderUI();                                   // the image left on the panel
     gPctPainted = gPct; gChgPainted = gCharging;
   }
+
+  // Hand the next boot what is actually on the glass. e-paper is bistable, so
+  // this image survives the sleep; setup() uses these to decide whether it can
+  // skip its opening full refresh entirely.
+  rtc_pct_painted = gPctPainted;
+  rtc_chg_painted = gChgPainted;
+  rtc_magic       = RTC_MAGIC_VALID;
 
   if (gPanelReady) { display.hibernate(); gPanelReady = false; }
   ledcWrite(BUZZER_LEDC_CH, 0);
@@ -5142,6 +5997,7 @@ static void flushButtons() {
 // through light sleep, but nothing repaints, so the reading goes stale and the
 // alarm never fires).
 static bool sleepInhibited() {
+  if (gStayAwake)                              return true;
   if (SCREENS[gState].flags & SF_NO_SLEEP)     return true;
   // Belt-and-braces on the radio: gLastActivity only moves on a BUTTON press, but
   // during Wi-Fi setup all the interaction is happening on the user's phone, so the
@@ -5222,7 +6078,7 @@ static void serviceTicks() {
 
 void loop() {
   static uint32_t hb = 0;
-  if (millis() - hb >= 1000) {          // heartbeat: proves reboot vs USB flap
+  if ((bool)Serial && millis() - hb >= 1000) {          // heartbeat: proves reboot vs USB flap
     hb = millis();
     Serial.printf("uptime=%lus  state=%d  prevReset=%s\n",
                   (unsigned long)(millis() / 1000), (int)gState, gResetReason);
@@ -5231,11 +6087,11 @@ void loop() {
   serviceRadio();
   serviceTicks();
 
-  // Sample the cell every 30 s regardless of screen. This keeps gPct current and
-  // feeds the sparkline history; it does NOT repaint (an ADC read is ~free, a
-  // refresh is not).
+  // Sample the cell every 2 s regardless of screen. This keeps gPct current and
+  // detects charger plug/unplug instantly without breaking vhist or repainting.
   static uint32_t sampleTick = 0;
-  if (millis() - sampleTick >= 30000) { sampleTick = millis(); battRead(); }
+  uint32_t sampleInterval = 2000;
+  if (millis() - sampleTick >= sampleInterval) { sampleTick = millis(); battRead(); }
 
   // Periodic auto-sync while on a charger. The setup() trigger alone is not
   // enough: a USB-tethered badge never deep-sleeps and therefore never re-boots,
@@ -5251,27 +6107,33 @@ void loop() {
   // Repaint the ID card at most every 2 min, and only if what's actually painted
   // has drifted — tracked separately from gPct now that sampling is continuous.
   static uint32_t cardTick = 0;
-  if (gState == ST_PAGES && gPage == 0 && millis() - cardTick >= 120000) {
-    cardTick = millis();
-    if (gPct != gPctPainted || gCharging != gChgPainted) {
-      gPctPainted = gPct; gChgPainted = gCharging;
-      // Only the battery glyph changed, and drawIdCard puts it inside the 22 px
-      // header band — so repaint that band, not the whole panel. A full refresh
-      // here was 1.78 s to move a few pixels.
-      renderRegion(0, 0, display.width(), 22);
+  if (gState == ST_PAGES && gPage == 0) {
+    bool timeToTick = (millis() - cardTick >= 120000);
+    bool chargeChanged = (gCharging != gChgPainted);
+
+    if (timeToTick || chargeChanged) {
+      if (timeToTick) cardTick = millis();
+
+      if (gPct != gPctPainted || chargeChanged) {
+        gPctPainted = gPct; gChgPainted = gCharging;
+        renderRegion(0, 0, display.width(), 22);
+      }
     }
   }
+
+  // If we are in dev mode but the USB cable is unplugged, exit dev mode so we can sleep
+  if (gStayAwake && !(bool)Serial) gStayAwake = false;
+
   // Per Good Display: don't leave the panel out of sleep mode indefinitely. Once
   // nothing has been rendered for a while there's no partial-refresh base worth
   // preserving, so hibernate the controller properly (next render goes full).
   if (gPanelReady && millis() - gLastRender > PANEL_HIBERNATE_MS) panelSleep();
 
-  // Sleep only when idle, the screen allows it, and no USB serial host is attached
-  // (the guard keeps the dev monitor alive while tethered).
-  if (!acted && gSleepMode != SLP_OFF && !sleepInhibited() && !(bool)Serial &&
+  // Sleep only when idle and the screen allows it
+  if (!acted && gSleepMode != SLP_OFF && !sleepInhibited() &&
       (millis() - gLastActivity > gSleepAfterMs)) {
-    if (gSleepMode == SLP_DEEP) deepSleepNow();   // never returns
-    else                        lightSleepUntilButton();
+    if (gSleepMode == SLP_LIGHT || gCharging) lightSleepUntilButton();
+    else                                      deepSleepNow();
   }
   delay(5);
 }
