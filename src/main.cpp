@@ -483,7 +483,7 @@ enum State { ST_PAGES, ST_MENU, ST_SETTINGS, ST_QR, ST_I2C, ST_SYSINFO,
              // projects -> that project's tasks -> one task.
              ST_PIPELINE, ST_PROJECT, ST_TASK, ST_PAIR, ST_SYNC, ST_FWUP,
              ST_TTT, ST_DICE, ST_HILO, ST_2048, ST_SNAKE, ST_TTT2, ST_LIFE, ST_SIMON,
-             ST_SOKOBAN, ST_PICROSS, ST_DUNGEON,
+             ST_SOKOBAN, ST_PICROSS, ST_DUNGEON, ST_MUSIC,
              // Gift edition only: the story deck LEFT opens, where the pipeline
              // would be. LAST in the enum, not next to the pipeline it replaces,
              // so that compiling it out shifts no other state number and the team
@@ -613,6 +613,7 @@ static const char* const ITEMS_TOOLS[] = { "Badge Front",
                                            "Auth Mark",
 #endif
                                            "QR Code", "Clock", "Stopwatch", "Timer",
+                                           "Music",
                                            "Qwiic Scan", "Wi-Fi Setup", "WiFi / OTA",
                                            "System Info", "CPU & Memory", "Battery Detail",
 #ifndef BADGE_EDITION_GIFT
@@ -641,7 +642,7 @@ static const char* const ITEMS_TOOLS[] = { "Badge Front",
 // add an item to one list and forget the other, and the build stops here rather
 // than opening the wrong screen on the hardware.
 enum ToolRow : int {
-  TL_BANNER, TL_AUTH, TL_QR, TL_CLOCK, TL_STOPWATCH, TL_TIMER, TL_I2C,
+  TL_BANNER, TL_AUTH, TL_QR, TL_CLOCK, TL_STOPWATCH, TL_TIMER, TL_MUSIC, TL_I2C,
   TL_SETUP, TL_NET, TL_SYSINFO, TL_HWINFO, TL_BATTADV,
 #ifndef BADGE_EDITION_GIFT
   TL_PAIR, TL_FWUP,
@@ -949,6 +950,140 @@ static int lipoPct(float v) {
     }
   return 100;
 }
+// ===========================================================================
+//  MUSIC  (Tools > Music)
+// ===========================================================================
+//  Everything here is transposed ABOVE concert pitch, and that is not a stylistic
+//  choice — it is the transducer.
+//
+//  U4 is a Buzzer8530SMD: a MAGNETIC buzzer, not a wideband speaker. It has a
+//  sharp mechanical resonance at BUZZER_HZ (2730 Hz) — which is exactly why
+//  uiBeep() and alarmTone() use that frequency and nothing else. Sensitivity
+//  falls away steeply either side of it: a melody written where a piano would
+//  play it, around middle C at 262 Hz, is more than three octaves below
+//  resonance and comes out as a faint tick you have to hold the badge to your
+//  ear to hear.
+//
+//  So each tune below is written so its range brackets 2730 Hz — roughly G6
+//  (1568) to G7 (3136). That puts the loudest notes right on resonance and the
+//  quietest an octave below it, which is the most a monophonic square wave on
+//  this part is going to give. It sounds high because it has to.
+//
+//  Equal temperament, A4 = 440 Hz, rounded to the nearest hertz — ledcWriteTone
+//  takes an integer and the divider quantises it further anyway.
+#define N_C6  1047
+#define N_D6  1175
+#define N_E6  1319
+#define N_G6  1568
+#define N_GS6 1661
+#define N_A6  1760
+#define N_B6  1976
+#define N_C7  2093
+#define N_D7  2349
+#define N_DS7 2489
+#define N_E7  2637
+#define N_F7  2794
+#define N_FS7 2960
+#define N_G7  3136
+#define N_REST   0
+
+struct Note { uint16_t hz; uint16_t ms; };
+struct Tune { const char* name; const Note* notes; uint8_t n; };
+
+// An original fanfare, and the reason it is first: it is the one thing here
+// that is ours. Rising C-major arpeggio, then a two-note accent that lands on
+// G7 — the note nearest resonance, so the tune ends on its loudest sound.
+static const Note T_ONETAP[] = {
+  {N_G6, 90}, {N_C7, 90}, {N_E7, 90}, {N_G7, 260},
+  {N_REST, 70}, {N_E7, 90}, {N_G7, 340},
+};
+// Beethoven, 1824. Public domain, as is everything else below — a badge that
+// ships to other people is not the place for music somebody still owns.
+static const Note T_JOY[] = {
+  {N_E7,220},{N_E7,220},{N_F7,220},{N_G7,220},
+  {N_G7,220},{N_F7,220},{N_E7,220},{N_D7,220},
+  {N_C7,220},{N_C7,220},{N_D7,220},{N_E7,220},
+  {N_E7,330},{N_D7,110},{N_D7,440},
+};
+// Beethoven, c. 1810 — the opening figure, twice, and nothing after it.
+//
+// The piece then falls to a low arpeggio (C, E, A below the theme). Written
+// where it belongs that lands at 1047 Hz, an octave and a half under resonance,
+// where this buzzer is most of the way to silent — the phrase would drop out
+// mid-tune and read as a fault. Transposing just that phrase up would invert
+// the contour, which is the half of it people recognise. So it stops at the
+// figure that survives the transducer.
+static const Note T_ELISE[] = {
+  {N_E7,150},{N_DS7,150},{N_E7,150},{N_DS7,150},{N_E7,150},
+  {N_B6,150},{N_D7,150},{N_C7,150},{N_A6,380},
+  {N_REST,120},
+  {N_E7,150},{N_DS7,150},{N_E7,150},{N_DS7,150},{N_E7,150},
+  {N_B6,150},{N_D7,150},{N_C7,150},{N_A6,480},
+};
+// Petzold's Minuet in G, long misattributed to Bach. Public domain either way.
+static const Note T_MINUET[] = {
+  {N_D7,300},{N_G6,110},{N_A6,110},{N_B6,110},{N_C7,110},
+  {N_D7,300},{N_G6,300},{N_G6,300},
+  {N_E7,300},{N_C7,110},{N_D7,110},{N_E7,110},{N_FS7,110},
+  {N_G7,300},{N_G6,300},{N_G6,300},
+};
+// English traditional, 16th century.
+static const Note T_GREEN[] = {
+  {N_A6,200},{N_C7,300},{N_D7,150},{N_E7,300},{N_F7,150},
+  {N_E7,300},{N_D7,150},{N_B6,300},{N_G6,150},
+  {N_A6,300},{N_B6,150},{N_C7,300},{N_A6,150},
+  {N_A6,300},{N_GS6,150},{N_A6,450},
+};
+// The stadium call. Traditional, no known author.
+static const Note T_CHARGE[] = {
+  {N_G6,120},{N_C7,120},{N_E7,120},{N_G7,240},
+  {N_REST,60},{N_E7,120},{N_G7,420},
+};
+
+#define TUNE(nm, arr) { nm, arr, (uint8_t)(sizeof(arr) / sizeof((arr)[0])) }
+static const Tune TUNES[] = {
+  TUNE("Onetap",       T_ONETAP),
+  TUNE("Ode to Joy",   T_JOY),
+  TUNE("Fur Elise",    T_ELISE),      // ASCII only: the fonts stop at codepoint 126
+  TUNE("Minuet in G",  T_MINUET),
+  TUNE("Greensleeves", T_GREEN),
+  TUNE("Charge!",      T_CHARGE),
+};
+static const int TUNES_N = (int)(sizeof(TUNES) / sizeof(TUNES[0]));
+
+// fwd: defined near loop(). tunePlay() needs it for the same reason the
+// blocking game animations do — see there.
+static void flushButtons();
+
+// Blocking, like every other sound on this badge, and for the reason stated at
+// toneBlocking(): the buzzer and the e-paper boost converter share a rail that
+// browns out when both draw at once. A tune that played in the background would
+// eventually overlap a refresh. Nothing repaints while this runs.
+//
+// Any button aborts, polled between notes the way lifeRun() polls between
+// generations — six seconds of Greensleeves with no way to stop it is a feature
+// nobody wants twice. flushButtons() afterwards so the press that stopped the
+// music is not then read as a menu keypress.
+//
+// Not gated on gSndGame: reaching this took four deliberate presses and a
+// screen that says RIGHT = play. A mute that silences the jukebox reads as a
+// broken jukebox.
+static void tunePlay(const Tune& t) {
+  for (uint8_t i = 0; i < t.n; ++i) {
+    const Note& n = t.notes[i];
+    if (n.hz) toneBlocking(n.hz, n.ms);
+    else      delay(n.ms);
+    // A gap, or two notes at the same pitch run together into one long one and
+    // the rhythm disappears.
+    ledcWrite(BUZZER_LEDC_CH, 0);
+    delay(18);
+    for (int b = 0; b < BUTTON_COUNT; ++b)
+      if (digitalRead(BUTTON_PINS[b]) == LOW) { i = t.n; break; }
+  }
+  ledcWrite(BUZZER_LEDC_CH, 0);
+  flushButtons();
+}
+
 // ---- cell spec + charge-rate math (drives the advanced battery page) --------
 #define BATT_CAPACITY_MAH 50.0f      // the installed cell
 #define R9_KOHM           2.0f       // MCP73831 PROG resistor -> I_chg = 1000/R9 mA
@@ -4174,6 +4309,21 @@ static const char* i2cRowLabel(int i, char* b, size_t n) {
   snprintf(b, n, "0x%02X  %s", gI2cAddr[i], i2cName(gI2cAddr[i]));
   return b;
 }
+// ---- Music -----------------------------------------------------------------
+// Plain scrolling list of TUNES[]. The note count doubles as the value column,
+// which is the only honest thing this screen knows about a tune before it plays
+// — a length in seconds would need the durations summed, and they are already
+// summed by the ear.
+static ListView gMusicView = { 0, 0, (int8_t)TUNES_N };
+static const char* musicRowLabel(int i, char*, size_t) { return TUNES[i].name; }
+static const char* musicRowValue(int i, char* b, size_t n) {
+  snprintf(b, n, "%u", (unsigned)TUNES[i].n);
+  return b;
+}
+static void drawMusic() {
+  drawListCb("MUSIC", gMusicView, "RIGHT = play", musicRowLabel, musicRowValue);
+}
+
 static ListView gI2cView = { 0, 0, 0 };
 static void drawI2c() {
   gI2cView.n = (int8_t)gI2cN;
@@ -4919,6 +5069,7 @@ static void launchSelected() {
         case TL_CLOCK:     gotoState(ST_CLOCK);  break;
         case TL_STOPWATCH: swReset(); gotoState(ST_STOPWATCH); break;
         case TL_TIMER:     tmReset(); gotoState(ST_TIMER);     break;
+        case TL_MUSIC:     gMusicView.sel = gMusicView.top = 0; gotoState(ST_MUSIC); break;
         case TL_I2C:       i2cScan(); gI2cView.sel = gI2cView.top = 0; gotoState(ST_I2C); break;
         case TL_SETUP:     gotoState(ST_SETUP); break;
         case TL_NET:       gNetMsg[0] = 0; gotoState(ST_NET); break;
@@ -5036,6 +5187,16 @@ static void keyI2c(int idx, bool) {
   else if (idx == B_RIGHT) { i2cScan(); gI2cView.sel = gI2cView.top = 0; renderUI(); }
   else if (idx == B_UP)    { if (gI2cN) { listMove(gI2cView, -1); renderMenuMove(); } }
   else if (idx == B_DOWN)  { if (gI2cN) { listMove(gI2cView, +1); renderMenuMove(); } }
+}
+// RIGHT plays the highlighted tune. No repaint around it: the panel already
+// shows this list, tunePlay() blocks, and refreshing mid-tune would put the
+// boost converter and the buzzer on the rail together — the one combination
+// toneBlocking() exists to avoid.
+static void keyMusic(int idx, bool) {
+  if      (idx == B_HOME)  openMenu(MENU_TOOLS);
+  else if (idx == B_RIGHT) tunePlay(TUNES[constrain((int)gMusicView.sel, 0, TUNES_N - 1)]);
+  else if (idx == B_UP)    { listMove(gMusicView, -1); renderMenuMove(); }
+  else if (idx == B_DOWN)  { listMove(gMusicView, +1); renderMenuMove(); }
 }
 static void keyHwInfo(int idx, bool) {
   if      (idx == B_HOME)  openMenu(MENU_TOOLS);
@@ -5656,6 +5817,7 @@ static const Screen SCREENS[] = {
   /* ST_SOKOBAN  */ { drawSokoban,  keySokoban,  SF_GAME },
   /* ST_PICROSS  */ { drawPicross,  keyPicross,  SF_GAME },
   /* ST_DUNGEON  */ { drawDungeon,  keyDungeon,  SF_GAME },
+  /* ST_MUSIC    */ { drawMusic,    keyMusic,    0 },
 #ifdef BADGE_EDITION_GIFT
   /* ST_GIFT     */ { drawGift,     keyGift,     0 },
 #endif

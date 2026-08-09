@@ -127,6 +127,14 @@ GIFT_BODY_LINES = 5
 # exactly this many cells.
 SOKO_CELLS = 64
 
+# The buzzer is a magnetic transducer resonant at BUZZER_HZ, and it is close to
+# deaf far from that. Tunes are written to bracket it; these bounds are roughly
+# an octave and a half either side, which is as far as a note can stray before
+# it stops being heard as part of the melody.
+BUZZER_RESONANCE_HZ = 2730
+NOTE_MIN_HZ = 900
+NOTE_MAX_HZ = 4200
+
 
 def join_literals(expr, defines):
     """C adjacent-string-literal concatenation: `"a" MACRO "b"` -> 'a...b'.
@@ -379,7 +387,33 @@ def main():
                     (line, f"sokoLevels[{n}]: " + "; ".join(why), "-", "level", 0, 0)
                 )
 
-    print(f"measured {checked} literal textAt()/drawCentered()/giftBody()/GIFT_TEAM/sokoLevels items against {PANEL_W} px")
+    # Tune tables. A mistyped frequency does not fail to compile and does not
+    # crash — it plays a note nobody can hear, or a screech, and only on the
+    # hardware. Same failure class as the Sokoban levels: data that looks right
+    # in the source and is wrong in the field.
+    notes = {
+        name: int(hz)
+        for name, hz in re.findall(r"#define\s+(N_[A-Z0-9]+)\s+(\d+)", src)
+    }
+    for m in re.finditer(r"static const Note (T_\w+)\[\]\s*=\s*\{(.*?)\n\};", src, re.S):
+        tune, body = m.group(1), re.sub(r"//[^\n]*", "", m.group(2))
+        pitches = re.findall(r"\{\s*(N_\w+)\s*,\s*(\d+)\s*\}", body)
+        checked += 1
+        if not pitches:
+            failures.append((src[: m.start()].count("\n") + 1, f"{tune}: no notes parsed", "-", "tune", 0, 0))
+            continue
+        for sym, _ms in pitches:
+            hz = notes.get(sym)
+            if hz is None:
+                why = f"{tune}: {sym} is not in the note table"
+            elif hz and not (NOTE_MIN_HZ <= hz <= NOTE_MAX_HZ):
+                why = (f"{tune}: {sym} is {hz} Hz, outside {NOTE_MIN_HZ}-{NOTE_MAX_HZ} "
+                       f"(buzzer resonates at {BUZZER_RESONANCE_HZ})")
+            else:
+                continue
+            failures.append((src[: m.start()].count("\n") + 1, why, "-", "tune", 0, 0))
+
+    print(f"measured {checked} literal textAt()/drawCentered()/giftBody()/GIFT_TEAM/sokoLevels/tune items against {PANEL_W} px")
     if failures:
         print(f"\n{len(failures)} OVERFLOW:")
         for line, text, font, x, w, right in failures:
