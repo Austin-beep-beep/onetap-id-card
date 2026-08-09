@@ -985,6 +985,9 @@ static int lipoPct(float v) {
 #define N_F7  2794
 #define N_FS7 2960
 #define N_G7  3136
+#define N_A7  3520
+#define N_AS7 3729
+#define N_C8  4186
 #define N_REST   0
 
 struct Note { uint16_t hz; uint16_t ms; };
@@ -1039,6 +1042,36 @@ static const Note T_CHARGE[] = {
   {N_G6,120},{N_C7,120},{N_E7,120},{N_G7,240},
   {N_REST,60},{N_E7,120},{N_G7,420},
 };
+// Korobeiniki — Russian folk song, words by Nekrasov, 1861. Widely known now as
+// the Tetris theme; called by its own name here because the FOLK MELODY is what
+// is public domain. "Tetris" is a trademark of The Tetris Company and naming it
+// that would imply an association this badge does not have.
+//
+// Transcribed from robsoncouto/arduino-songs (his sketch, his transcription,
+// used with the credit he asks for in that repo's README) and then converted:
+// his format is note-plus-duration-divisor against a tempo, this one is
+// explicit Hz and milliseconds. Shifted +2 octaves, which lands it at
+// 1760-3520 Hz — the best-fitting tune here, straddling the 2730 Hz resonance
+// almost evenly. Cut after the A section, on its own cadence, rather than
+// stopping mid-phrase.
+static const Note T_KOROB[] = {
+  {N_E7,416},{N_B6,208},{N_C7,208},{N_D7,416},{N_C7,208},{N_B6,208},
+  {N_A6,416},{N_A6,208},{N_C7,208},{N_E7,416},{N_D7,208},{N_C7,208},
+  {N_B6,624},{N_C7,208},{N_D7,416},{N_E7,416},{N_C7,416},{N_A6,416},
+  {N_A6,416},
+};
+// "Good Morning to All", Hill sisters, 1893 — the melody Happy Birthday is sung
+// to. Warner/Chappell's claim over it was ruled invalid in 2015 and the case
+// settled in 2016; it is public domain. Same source and conversion as above,
+// shifted +3 octaves and taken at 0.8x, because fifteen seconds of square wave
+// is a long time to stand there.
+static const Note T_BIRTHDAY[] = {
+  {N_C7,342},{N_C7,171},{N_D7,513},{N_C7,513},{N_F7,513},{N_E7,1028},
+  {N_C7,342},{N_C7,171},{N_D7,513},{N_C7,513},{N_G7,513},{N_F7,1028},
+  {N_C7,342},{N_C7,171},{N_C8,513},{N_A7,513},{N_F7,513},{N_E7,513},
+  {N_D7,513},{N_AS7,342},{N_AS7,171},{N_A7,513},{N_F7,513},{N_G7,513},
+  {N_F7,1028},
+};
 
 #define TUNE(nm, arr) { nm, arr, (uint8_t)(sizeof(arr) / sizeof((arr)[0])) }
 static const Tune TUNES[] = {
@@ -1048,6 +1081,8 @@ static const Tune TUNES[] = {
   TUNE("Minuet in G",  T_MINUET),
   TUNE("Greensleeves", T_GREEN),
   TUNE("Charge!",      T_CHARGE),
+  TUNE("Korobeiniki",  T_KOROB),
+  TUNE("Happy Bday",   T_BIRTHDAY),   // shortened: the list column is ~150 px
 };
 static const int TUNES_N = (int)(sizeof(TUNES) / sizeof(TUNES[0]));
 
