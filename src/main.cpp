@@ -1060,6 +1060,33 @@ static const Note T_KOROB[] = {
   {N_B6,624},{N_C7,208},{N_D7,416},{N_E7,416},{N_C7,416},{N_A6,416},
   {N_A6,416},
 };
+// Beethoven's Fifth, 1808 — the four-note motif, written out by hand rather
+// than lifted, because it is four notes twice and there is nothing to get wrong.
+//
+// It is also the best-fitting thing in this list by some margin: G-G-G-Eb then
+// F-F-F-D spans 2349-3136 Hz, a fifth, sitting right across resonance. Nothing
+// here drops away, which is the opposite of the problem every long melody has
+// on this buzzer.
+static const Note T_FIFTH[] = {
+  {N_G7,140},{N_G7,140},{N_G7,140},{N_DS7,700},
+  {N_REST,150},
+  {N_F7,140},{N_F7,140},{N_F7,140},{N_D7,900},
+};
+// English traditional, 16th century or thereabouts. Same source and conversion
+// as the two below; +2 octaves.
+static const Note T_XMAS[] = {
+  {N_C7,428},{N_F7,428},{N_F7,214},{N_G7,214},{N_F7,214},{N_E7,214},
+  {N_D7,428},{N_D7,428},{N_D7,428},{N_G7,428},{N_G7,214},{N_A7,214},
+  {N_G7,214},{N_F7,214},{N_E7,428},{N_C7,428},{N_C7,428},{N_A7,428},
+  {N_A7,214},{N_AS7,214},{N_A7,214},{N_G7,214},{N_F7,428},{N_D7,428},
+};
+// "The Lick" — the seven-note jazz cliche every horn player has played ten
+// thousand times. No author, no owner; it is a scale fragment that turns up in
+// Bach and in bebop, and it is in here because somebody will find it and laugh.
+static const Note T_LICK[] = {
+  {N_D7,277},{N_E7,277},{N_F7,277},{N_G7,277},{N_E7,555},{N_C7,277},
+  {N_D7,900},
+};
 // "Good Morning to All", Hill sisters, 1893 — the melody Happy Birthday is sung
 // to. Warner/Chappell's claim over it was ruled invalid in 2015 and the case
 // settled in 2016; it is public domain. Same source and conversion as above,
@@ -1082,6 +1109,9 @@ static const Tune TUNES[] = {
   TUNE("Greensleeves", T_GREEN),
   TUNE("Charge!",      T_CHARGE),
   TUNE("Korobeiniki",  T_KOROB),
+  TUNE("Fifth",        T_FIFTH),
+  TUNE("The Lick",     T_LICK),
+  TUNE("Merry Xmas",   T_XMAS),
   TUNE("Happy Bday",   T_BIRTHDAY),   // shortened: the list column is ~150 px
 };
 static const int TUNES_N = (int)(sizeof(TUNES) / sizeof(TUNES[0]));
