@@ -176,7 +176,7 @@ static void scoreSave(const char* key, uint32_t score);
 // The image also has to *contain* FW_VERSION as a literal for
 // scripts/publish-firmware.mjs to check, which is what catches the classic
 // mistake of bumping the number and publishing yesterday's binary.
-#define FW_SEMVER  "1.7.0"
+#define FW_SEMVER  "1.7.1"
 #define FW_VERSION "Labs Id v" FW_SEMVER
 
 // ---------------------------------------------------------------------------
@@ -567,10 +567,17 @@ static void listMove(ListView& v, int delta, int rows = LIST_ROWS) {
 }
 
 // ---- menu tree (two levels; a flat parent table is enough at this depth) ----
-enum MenuId : uint8_t { MENU_ROOT, MENU_GAMES, MENU_TOOLS, MENU_TTT, MENU_COUNT };
+enum MenuId : uint8_t { MENU_ROOT, MENU_GAMES, MENU_TOOLS, MENU_TTT,
+                        // Tools split into categories — see MENUS[] for why.
+                        MENU_CARD, MENU_TIME, MENU_NET, MENU_SYS, MENU_COUNT };
 static void openMenu(MenuId id = MENU_ROOT);
 static void leaveState();
-struct MenuDef { const char* title; const char* const* items; int8_t n; };
+// `parent` is where LEFT/HOME and the "< Back" row go from here. It used to be
+// implicit — keyMenu() sent every submenu straight to MENU_ROOT — which was
+// already wrong for the tic-tac-toe submenu (HOME from it skipped Games) and
+// would be wrong for every Tools category below. One field, and back is back at
+// any depth.
+struct MenuDef { const char* title; const char* const* items; int8_t n; MenuId parent; };
 
 // Row 0 is the one contextual feature on the badge, and it is what LEFT opens
 // from the home screen. On a team badge that is the work pipeline; on the gift
@@ -606,32 +613,59 @@ enum GameRow : int {
 // The launcher used to switch on bare row numbers, so inserting an item here
 // silently re-pointed every row below it. TL_* below is the single source of
 // order: add a name to both lists and nothing else has to be renumbered.
-static const char* const ITEMS_TOOLS[] = { "Badge Front",
+// Tools is a CATEGORY chooser now, not a flat list.
+//
+// It had grown to fifteen rows. LIST_ROWS is five, so reaching the bottom of it
+// meant three screens of scrolling, and every keypress on this panel costs a
+// partial refresh — roughly 0.4 s of staring at e-paper per row. Getting to
+// Battery Detail was twelve presses and about five seconds.
+//
+// Four categories plus Music, which stays at the top level because it is a
+// single screen and a submenu holding one item is just an extra press. Every
+// category below fits inside LIST_ROWS with nothing hidden, so once you are in
+// one there is no scrolling at all. This list is six rows, one over — but the
+// sixth is "< Back", which HOME already does, so in practice it never scrolls
+// either.
+// Order is chosen, not alphabetical. listMove() wraps, so in a six-row list the
+// costs from the top are 0,1,2,3,2,1 — row 3 is the expensive seat and the ends
+// are cheap. Music is a single destination, so it takes row 3 where it costs the
+// least in total; the four-item categories sit near the top where their extra
+// depth is paid for once. Card leads because the badge faces are the thing you
+// actually hold up to someone.
+//
+// Measured over all fifteen destinations: worst case 6 presses, 66 total. The
+// flat list was 9 and 78. A pure press-count optimum exists at 64 but buries
+// Card in the middle, which is not worth two presses.
+static const char* const ITEMS_TOOLS[] = { "Card", "Network", "System",
+                                           "Music", "Time", "< Back" };
+
+// The badge's own faces.
+static const char* const ITEMS_CARD[]  = { "Badge Front",
 #ifdef BADGE_EDITION_GIFT
                                            "Makers Mark",
 #else
                                            "Auth Mark",
 #endif
-                                           "QR Code", "Clock", "Stopwatch", "Timer",
-                                           "Music",
-                                           "Qwiic Scan", "Wi-Fi Setup", "WiFi / OTA",
-                                           "System Info", "CPU & Memory", "Battery Detail",
+                                           "QR Code", "< Back" };
+// Anything that counts.
+static const char* const ITEMS_TIME[]  = { "Clock", "Stopwatch", "Timer", "< Back" };
+// Anything that needs the radio.
+static const char* const ITEMS_NET[]   = { "Wi-Fi Setup", "WiFi / OTA",
 #ifndef BADGE_EDITION_GIFT
-                                           // The two dashboard-facing items sit
-                                           // together at the end: one links the
-                                           // badge to a person, the other pulls
-                                           // what that link makes available.
-                                           //
-                                           // Both are absent from the gift build.
-                                           // Neither can work without pairing this
+                                           // The two dashboard-facing items. Both
+                                           // are absent from the gift build:
+                                           // neither works without pairing the
                                            // badge to a team account, and pairing
-                                           // it would replace the name on the
-                                           // plaque with whoever tapped Pair —
-                                           // so the rows are removed rather than
-                                           // left in to fail politely.
+                                           // would replace the name on the plaque
+                                           // with whoever tapped Pair — so the rows
+                                           // are removed rather than left in to
+                                           // fail politely.
                                            "Pair Badge", "Check for Update",
 #endif
                                            "< Back" };
+// Anything that reports on the hardware.
+static const char* const ITEMS_SYS[]   = { "System Info", "CPU & Memory",
+                                           "Battery Detail", "Qwiic Scan", "< Back" };
 
 // Counts derive from the arrays. They used to be written out three times — here,
 // in gMenuView below, and in the launchSelected switch — and adding one item
@@ -641,22 +675,40 @@ static const char* const ITEMS_TOOLS[] = { "Badge Front",
 // Row indices for ITEMS_TOOLS, in the same order. The static_assert is the point:
 // add an item to one list and forget the other, and the build stops here rather
 // than opening the wrong screen on the hardware.
-enum ToolRow : int {
-  TL_BANNER, TL_AUTH, TL_QR, TL_CLOCK, TL_STOPWATCH, TL_TIMER, TL_MUSIC, TL_I2C,
-  TL_SETUP, TL_NET, TL_SYSINFO, TL_HWINFO, TL_BATTADV,
+enum ToolRow : int { TL_CARD, TL_NETWORK, TL_SYSTEM, TL_MUSIC, TL_TIME, TL_BACK, TL_COUNT };
+enum CardRow : int { CR_BANNER, CR_AUTH, CR_QR, CR_BACK, CR_COUNT };
+enum TimeRow : int { TR_CLOCK, TR_STOPWATCH, TR_TIMER, TR_BACK, TR_COUNT };
+enum NetRow  : int {
+  NR_SETUP, NR_OTA,
 #ifndef BADGE_EDITION_GIFT
-  TL_PAIR, TL_FWUP,
+  NR_PAIR, NR_FWUP,
 #endif
-  TL_BACK, TL_COUNT
+  NR_BACK, NR_COUNT
 };
+enum SysRow  : int { SR_SYSINFO, SR_HWINFO, SR_BATTADV, SR_I2C, SR_BACK, SR_COUNT };
+
 static_assert(TL_COUNT == NELEM(ITEMS_TOOLS), "ToolRow must match ITEMS_TOOLS");
+static_assert(CR_COUNT == NELEM(ITEMS_CARD),  "CardRow must match ITEMS_CARD");
+static_assert(TR_COUNT == NELEM(ITEMS_TIME),  "TimeRow must match ITEMS_TIME");
+static_assert(NR_COUNT == NELEM(ITEMS_NET),   "NetRow must match ITEMS_NET");
+static_assert(SR_COUNT == NELEM(ITEMS_SYS),   "SysRow must match ITEMS_SYS");
 static_assert(GM_COUNT == NELEM(ITEMS_GAMES), "GameRow must match ITEMS_GAMES");
+// Every category must fit the visible window, or the point of splitting Tools
+// up is lost — you would be back to scrolling, just one level deeper.
+static_assert(CR_COUNT <= LIST_ROWS, "Card category must fit without scrolling");
+static_assert(TR_COUNT <= LIST_ROWS, "Time category must fit without scrolling");
+static_assert(NR_COUNT <= LIST_ROWS, "Network category must fit without scrolling");
+static_assert(SR_COUNT <= LIST_ROWS, "System category must fit without scrolling");
 
 static const MenuDef MENUS[MENU_COUNT] = {
-  { "MENU",  ITEMS_ROOT,  NELEM(ITEMS_ROOT)  },
-  { "GAMES", ITEMS_GAMES, NELEM(ITEMS_GAMES) },   // submenus exceed LIST_ROWS, so they scroll
-  { "TOOLS", ITEMS_TOOLS, NELEM(ITEMS_TOOLS) },
-  { "TIC-TAC-TOE", ITEMS_TTT, NELEM(ITEMS_TTT) },
+  { "MENU",        ITEMS_ROOT,  NELEM(ITEMS_ROOT),  MENU_ROOT  },
+  { "GAMES",       ITEMS_GAMES, NELEM(ITEMS_GAMES), MENU_ROOT  },   // 11 rows, scrolls
+  { "TOOLS",       ITEMS_TOOLS, NELEM(ITEMS_TOOLS), MENU_ROOT  },
+  { "TIC-TAC-TOE", ITEMS_TTT,   NELEM(ITEMS_TTT),   MENU_GAMES },
+  { "CARD",        ITEMS_CARD,  NELEM(ITEMS_CARD),  MENU_TOOLS },
+  { "TIME",        ITEMS_TIME,  NELEM(ITEMS_TIME),  MENU_TOOLS },
+  { "NETWORK",     ITEMS_NET,   NELEM(ITEMS_NET),   MENU_TOOLS },
+  { "SYSTEM",      ITEMS_SYS,   NELEM(ITEMS_SYS),   MENU_TOOLS },
 };
 static MenuId   gMenuId = MENU_ROOT;
 // Selection/scroll persist per menu, so stepping back up lands where you left.
@@ -5124,30 +5176,62 @@ static void launchSelected() {
     case MENU_TTT:
       if      (sel == 0) { tttReset();               gotoState(ST_TTT); }
       else if (sel == 1) { ttt2Reset();              gotoState(ST_TTT2); }
-      else               openMenu(MENU_GAMES);
+      else               openMenu(MENUS[MENU_TTT].parent);
       break;
+    // Tools is a chooser now: five categories, each opening its own short list.
     case MENU_TOOLS:
       switch (sel) {
-        case TL_BANNER:    gotoState(ST_BANNER); break;
-        case TL_AUTH:      gotoState(ST_AUTH);   break;
-        case TL_QR:        gotoState(ST_QR);     break;
-        case TL_CLOCK:     gotoState(ST_CLOCK);  break;
-        case TL_STOPWATCH: swReset(); gotoState(ST_STOPWATCH); break;
-        case TL_TIMER:     tmReset(); gotoState(ST_TIMER);     break;
-        case TL_MUSIC:     gMusicView.sel = gMusicView.top = 0; gotoState(ST_MUSIC); break;
-        case TL_I2C:       i2cScan(); gI2cView.sel = gI2cView.top = 0; gotoState(ST_I2C); break;
-        case TL_SETUP:     gotoState(ST_SETUP); break;
-        case TL_NET:       gNetMsg[0] = 0; gotoState(ST_NET); break;
-        case TL_SYSINFO:   battRead(); gSysPage = 0; gotoState(ST_SYSINFO); break;
-        case TL_HWINFO:    gHwView.sel = gHwView.top = 0; gotoState(ST_HWINFO); break;
-        case TL_BATTADV:   battRead(); gotoState(ST_BATTADV); break;
-#ifndef BADGE_EDITION_GIFT
-        case TL_PAIR:      gPairPhase = PP_IDLE; gPairMsg[0] = 0; gotoState(ST_PAIR); break;
-        case TL_FWUP:      gFwPhase = FW_IDLE; gFwMsg[0] = 0; gotoState(ST_FWUP); break;
-#endif
-        default:           openMenu(MENU_ROOT); break;
+        case TL_CARD:    openMenu(MENU_CARD); break;
+        case TL_TIME:    openMenu(MENU_TIME); break;
+        // Music has no submenu of its own — it is a single screen, and a
+        // category holding one item is an extra press that buys nothing.
+        case TL_MUSIC:   gMusicView.sel = gMusicView.top = 0; gotoState(ST_MUSIC); break;
+        case TL_NETWORK: openMenu(MENU_NET); break;
+        case TL_SYSTEM:  openMenu(MENU_SYS); break;
+        default:         openMenu(MENUS[MENU_TOOLS].parent); break;
       }
       break;
+
+    case MENU_CARD:
+      switch (sel) {
+        case CR_BANNER: gotoState(ST_BANNER); break;
+        case CR_AUTH:   gotoState(ST_AUTH);   break;
+        case CR_QR:     gotoState(ST_QR);     break;
+        default:        openMenu(MENUS[MENU_CARD].parent); break;
+      }
+      break;
+
+    case MENU_TIME:
+      switch (sel) {
+        case TR_CLOCK:     gotoState(ST_CLOCK); break;
+        case TR_STOPWATCH: swReset(); gotoState(ST_STOPWATCH); break;
+        case TR_TIMER:     tmReset(); gotoState(ST_TIMER);     break;
+        default:           openMenu(MENUS[MENU_TIME].parent); break;
+      }
+      break;
+
+    case MENU_NET:
+      switch (sel) {
+        case NR_SETUP: gotoState(ST_SETUP); break;
+        case NR_OTA:   gNetMsg[0] = 0; gotoState(ST_NET); break;
+#ifndef BADGE_EDITION_GIFT
+        case NR_PAIR:  gPairPhase = PP_IDLE; gPairMsg[0] = 0; gotoState(ST_PAIR); break;
+        case NR_FWUP:  gFwPhase = FW_IDLE; gFwMsg[0] = 0; gotoState(ST_FWUP); break;
+#endif
+        default:       openMenu(MENUS[MENU_NET].parent); break;
+      }
+      break;
+
+    case MENU_SYS:
+      switch (sel) {
+        case SR_SYSINFO: battRead(); gSysPage = 0; gotoState(ST_SYSINFO); break;
+        case SR_HWINFO:  gHwView.sel = gHwView.top = 0; gotoState(ST_HWINFO); break;
+        case SR_BATTADV: battRead(); gotoState(ST_BATTADV); break;
+        case SR_I2C:     i2cScan(); gI2cView.sel = gI2cView.top = 0; gotoState(ST_I2C); break;
+        default:         openMenu(MENUS[MENU_SYS].parent); break;
+      }
+      break;
+
     default: break;
   }
 }
@@ -5186,7 +5270,7 @@ static void keyGift(int idx, bool) {
 // Badge Front / Auth Mark: no controls of their own, so every key steps back to
 // where you came from. Reached only from Tools.
 static void keyCardFace(int idx, bool) {
-  if (idx == B_HOME || idx == B_LEFT || idx == B_RIGHT) openMenu(MENU_TOOLS);
+  if (idx == B_HOME || idx == B_LEFT || idx == B_RIGHT) openMenu(MENU_CARD);
 }
 static void keyMenu(int idx, bool) {
   ListView& v = gMenuView[gMenuId];
@@ -5243,12 +5327,12 @@ static void keyHiLo(int idx, bool) {
   else if (idx == B_RIGHT || idx == B_LEFT) { if (hiloOver) { hiloReset(); renderGame(); } }
 }
 static void keyQr(int idx, bool) {
-  if      (idx == B_HOME)  openMenu(MENU_TOOLS);
+  if      (idx == B_HOME)  openMenu(MENU_CARD);
   else if (idx == B_RIGHT) { gQrSel = (gQrSel + 1) % QR_N;         renderUI(); }
   else if (idx == B_LEFT)  { gQrSel = (gQrSel + QR_N - 1) % QR_N;  renderUI(); }
 }
 static void keyI2c(int idx, bool) {
-  if      (idx == B_HOME)  openMenu(MENU_TOOLS);
+  if      (idx == B_HOME)  openMenu(MENU_SYS);
   else if (idx == B_RIGHT) { i2cScan(); gI2cView.sel = gI2cView.top = 0; renderUI(); }
   else if (idx == B_UP)    { if (gI2cN) { listMove(gI2cView, -1); renderMenuMove(); } }
   else if (idx == B_DOWN)  { if (gI2cN) { listMove(gI2cView, +1); renderMenuMove(); } }
@@ -5264,20 +5348,20 @@ static void keyMusic(int idx, bool) {
   else if (idx == B_DOWN)  { listMove(gMusicView, +1); renderMenuMove(); }
 }
 static void keyHwInfo(int idx, bool) {
-  if      (idx == B_HOME)  openMenu(MENU_TOOLS);
+  if      (idx == B_HOME)  openMenu(MENU_SYS);
   else if (idx == B_UP)    { listMove(gHwView, -1); renderMenuMove(); }
   else if (idx == B_DOWN)  { listMove(gHwView, +1); renderMenuMove(); }
   else if (idx == B_RIGHT) {
-    if (gHwView.sel == HW_BACK) openMenu(MENU_TOOLS);
+    if (gHwView.sel == HW_BACK) openMenu(MENU_SYS);
     else                        renderUI();          // re-sample the live counters
-  } else if (idx == B_LEFT) openMenu(MENU_TOOLS);
+  } else if (idx == B_LEFT) openMenu(MENU_SYS);
 }
 static void keyBattAdv(int idx, bool) {
-  if (idx == B_HOME) openMenu(MENU_TOOLS);
+  if (idx == B_HOME) openMenu(MENU_SYS);
   else               { battRead(); renderUI(); }      // any other key = refresh
 }
 static void keySysInfo(int idx, bool) {
-  if      (idx == B_HOME)  openMenu(MENU_TOOLS);
+  if      (idx == B_HOME)  openMenu(MENU_SYS);
   else if (idx == B_RIGHT) { gSysPage = (gSysPage + 1) % SYS_PAGES; renderUI(); }
   else if (idx == B_LEFT)  { gSysPage = (gSysPage + SYS_PAGES - 1) % SYS_PAGES; renderUI(); }
   else                     { battRead(); renderUI(); }              // UP/DOWN = refresh
@@ -5413,7 +5497,7 @@ static void otaArm() {
   snprintf(gNetMsg, sizeof(gNetMsg), "%s : %s", OTA_HOST, WiFi.localIP().toString().c_str());
 }
 static void keyClock(int idx, bool) {
-  if      (idx == B_HOME)  openMenu(MENU_TOOLS);
+  if      (idx == B_HOME)  openMenu(MENU_TIME);
   else if (idx == B_LEFT)  { sH24 = !sH24; settingsSave(); renderUI(); }
   else if (idx == B_UP || idx == B_RIGHT) {          // sync: radio up, sync, radio down
     TimeQuality oldQ = gTimeQ;
@@ -5429,7 +5513,7 @@ static void keyClock(int idx, bool) {
   }
 }
 static void keySetup(int idx, bool) {
-  if (idx == B_HOME) { portalEnd(); openMenu(MENU_TOOLS); return; }
+  if (idx == B_HOME) { portalEnd(); openMenu(MENU_NET); return; }
   if (!gPortalUp && idx == B_RIGHT) {
     // Order matters, and it used to be wrong. This was:
     //     renderUI(); portalBegin(); renderUI();
@@ -5449,7 +5533,7 @@ static void keySetup(int idx, bool) {
 }
 static void keyNet(int idx, bool) {
   if (gOtaPct >= 0) return;                         // ignore keys mid-update
-  if (idx == B_HOME) { if (gRadioUp) radioEnd(); openMenu(MENU_TOOLS); return; }
+  if (idx == B_HOME) { if (gRadioUp) radioEnd(); openMenu(MENU_NET); return; }
   if (!radioConfigured()) {                         // only useful action here
     if (idx == B_DOWN) gotoState(ST_SETUP);
     return;
@@ -5787,7 +5871,7 @@ static void keyPair(int idx, bool) {
     case PP_IDLE:
     case PP_FAIL:
       if (idx == B_RIGHT) { pairStart(); if (gPairPhase == PP_WAITING) { pairPollLoop(); renderUI(); } }
-      else if (idx == B_HOME) { gPairPhase = PP_IDLE; openMenu(MENU_TOOLS); }
+      else if (idx == B_HOME) { gPairPhase = PP_IDLE; openMenu(MENU_NET); }
       break;
     case PP_CLAIMED:
       if (idx == B_RIGHT) pairConfirm();
@@ -5808,13 +5892,13 @@ static void keyFwUp(int idx, bool) {
     case FW_UPTODATE:
     case FW_FAIL:
       if      (idx == B_RIGHT) { otaCheck(); renderUI(); gLastActivity = millis(); }
-      else if (idx == B_HOME)  { gFwPhase = FW_IDLE; openMenu(MENU_TOOLS); }
+      else if (idx == B_HOME)  { gFwPhase = FW_IDLE; openMenu(MENU_NET); }
       break;
     case FW_AVAILABLE:
       // otaInstall() does not return on success — it reboots. On failure it has
       // already set FW_FAIL and a reason.
       if      (idx == B_RIGHT) { otaInstall(); renderUI(); gLastActivity = millis(); }
-      else if (idx == B_HOME)  { gFwPhase = FW_IDLE; openMenu(MENU_TOOLS); }
+      else if (idx == B_HOME)  { gFwPhase = FW_IDLE; openMenu(MENU_NET); }
       break;
     default:
       // FW_CHECKING / FW_INSTALLING / FW_DONE all block the loop, so no key can
@@ -5824,13 +5908,13 @@ static void keyFwUp(int idx, bool) {
 }
 
 static void keyStopwatch(int idx, bool) {
-  if      (idx == B_HOME)  { swRun = false; openMenu(MENU_TOOLS); }   // exit auto-stops
+  if      (idx == B_HOME)  { swRun = false; openMenu(MENU_TIME); }   // exit auto-stops
   else if (idx == B_RIGHT) { swToggle();    renderGame(); }
   else if (idx == B_LEFT)  { if (swRun) { swLap = swElapsed(); renderGame(); } }
   else if (idx == B_DOWN)  { if (!swRun) { swReset(); renderGame(); } }
 }
 static void keyTimer(int idx, bool) {
-  if (idx == B_HOME) { tmRun = false; openMenu(MENU_TOOLS); return; }
+  if (idx == B_HOME) { tmRun = false; openMenu(MENU_TIME); return; }
   if (tmFired) {                                   // acknowledge and re-arm
     if (idx == B_RIGHT || idx == B_LEFT) { tmReset(); renderGame(); }
     return;
