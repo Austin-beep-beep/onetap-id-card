@@ -176,7 +176,7 @@ static void scoreSave(const char* key, uint32_t score);
 // The image also has to *contain* FW_VERSION as a literal for
 // scripts/publish-firmware.mjs to check, which is what catches the classic
 // mistake of bumping the number and publishing yesterday's binary.
-#define FW_SEMVER  "1.7.1"
+#define FW_SEMVER  "1.7.2"
 #define FW_VERSION "Labs Id v" FW_SEMVER
 
 // ---------------------------------------------------------------------------
@@ -1260,9 +1260,6 @@ static void battRead() {
 #if CHARGE_STAT_PIN >= 0
   gCharging = (digitalRead(CHARGE_STAT_PIN) == LOW);   // open-drain: LOW = charging
 #else
-  bool isSerial = (bool)Serial;
-  static bool wasSerial = false;
-
   if (gVbatPrev > 0) {                                 // need a prior sample to compare
     if      (gVbat > gVbatPrev + 0.05f) { gCharging = true; gVbatPrev = gVbat; }
     else if (gVbat < gVbatPrev - 0.05f) { gCharging = false; gVbatPrev = gVbat; }
@@ -1271,12 +1268,22 @@ static void battRead() {
     gVbatPrev = gVbat;
   }
 
-  // Heuristic: If we lose the USB data connection, we were definitely unplugged from a PC.
-  if (wasSerial && !isSerial) { gCharging = false; gVbatPrev = gVbat; }
-  // On boot / flash mode, if plugged into a PC, it's definitely charging.
-  if (isSerial) { gCharging = true; }
-
-  wasSerial = isSerial;
+  // USB data present means USB power present, so this is a sound POSITIVE hint
+  // and it stays.
+  //
+  // The reverse is not true, and asserting it caused a self-sustaining loop.
+  // There used to be a rule here that losing (bool)Serial meant "unplugged from
+  // a PC", clearing gCharging. But (bool)Serial reports whether a HOST has the
+  // CDC port OPEN, not whether a cable is attached — closing a serial monitor
+  // drops it with nothing unplugged. That made gCharging track the host's port
+  // state, loop()'s charge-change repaint fired on every flip, each repaint
+  // blocked ~1.74 s in a full refresh, the monitor saw no output and restarted
+  // its stream, and restarting the stream flipped the port state again. Round
+  // and round, a full-panel refresh every few seconds, on the rail this board
+  // browns out on.
+  //
+  // Unplugging is detected honestly by the voltage falling, a few lines up.
+  if ((bool)Serial) gCharging = true;
 #endif
 
   // Persist current state so it survives deep sleep
@@ -6417,15 +6424,32 @@ void loop() {
 
   // Repaint the ID card at most every 2 min, and only if what's actually painted
   // has drifted — tracked separately from gPct now that sampling is continuous.
-  static uint32_t cardTick = 0;
+  // A charge-state change repaints promptly rather than waiting out the two
+  // minutes — plugging in should show the bolt. But it gets its own floor.
+  //
+  // It had none, and that is half of why a flapping gCharging could pin the
+  // panel in a refresh loop: every flip repainted, and a repaint here is not
+  // cheap. renderRegion() promotes itself to a FULL refresh once FULL_EVERY
+  // partials have gone by, so the steady state of a fast flip is a 1.74 s
+  // full-panel refresh every few seconds, indefinitely. The trigger is fixed in
+  // battRead(), but nothing else should be able to do this either — no input
+  // deserves unlimited repaints of an e-paper panel.
+  //
+  // Not repainting yet does not lose the change: gChgPainted is only updated
+  // when the repaint actually happens, so it stays pending and lands as soon as
+  // the floor allows.
+  static const uint32_t CHG_REPAINT_MIN_MS = 15000;
+  static uint32_t cardTick = 0, chgPaintTick = 0;
   if (gState == ST_PAGES && gPage == 0) {
-    bool timeToTick = (millis() - cardTick >= 120000);
-    bool chargeChanged = (gCharging != gChgPainted);
+    bool timeToTick    = (millis() - cardTick >= 120000);
+    bool chargeChanged = (gCharging != gChgPainted) &&
+                         (millis() - chgPaintTick >= CHG_REPAINT_MIN_MS);
 
     if (timeToTick || chargeChanged) {
       if (timeToTick) cardTick = millis();
 
       if (gPct != gPctPainted || chargeChanged) {
+        if (chargeChanged) chgPaintTick = millis();
         gPctPainted = gPct; gChgPainted = gCharging;
         renderRegion(0, 0, display.width(), 22);
       }
