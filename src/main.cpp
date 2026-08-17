@@ -129,6 +129,7 @@ static void logBody(const char* tag, const char* body) {
 #include "fonts/AftikaBold8pt7b.h"
 #include "fonts/AftikaSemiBold9pt7b.h"
 #include "fonts/AftikaRegular9pt7b.h"
+#include "fonts/Micro5x7.h"
 
 #define F_BANNER (&Aftika_Bold20pt7b)
 #define F_NAME12 (&Aftika_Bold12pt7b)
@@ -137,6 +138,7 @@ static void logBody(const char* tag, const char* body) {
 #define F_BOLD8  (&Aftika_Bold8pt7b)
 #define F_HEAD   (&Aftika_SemiBold9pt7b)
 #define F_BODY   (&Aftika_Regular9pt7b)
+#define F_MICRO5 (&Micro5x7)
 
 // ---- Power management ------------------------------------------------------
 //  Idle -> light sleep, wake on any button. LIGHT sleep (not deep) because it
@@ -462,9 +464,25 @@ static void textAtFit(const char* s, const GFXfont* f, int16_t x, int16_t y,
 
 // pick the largest name font that fits maxW
 static const GFXfont* fitName(const char* s, int maxW) {
-  const GFXfont* fonts[] = { F_NAME12, F_NAME11, F_NAME10, F_BOLD8 };
+  const GFXfont* fonts[] = { F_NAME12, F_NAME11, F_NAME10, F_BOLD8, F_MICRO5 };
   for (auto f : fonts) if ((int)textW(s, f) <= maxW) return f;
-  return F_BOLD8;
+  return F_MICRO5;
+}
+
+// A monogram has to fit both dimensions. Width-only fitting is not enough here:
+// "AB" in the banner face is wider than the tile even though a single initial
+// looks excellent at that size. Keep a 2 px breathing margin inside the white
+// keyline as well as the keyline's own 2 px inset.
+static const GFXfont* fitMonogram(const char* s, int maxW, int maxH) {
+  const GFXfont* fonts[] = { F_BANNER, F_NAME12, F_NAME11, F_NAME10,
+                             F_HEAD, F_BODY, F_BOLD8, F_MICRO5 };
+  for (auto f : fonts) {
+    display.setFont(f);
+    int16_t x1, y1; uint16_t w, h;
+    display.getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+    if ((int)w <= maxW && (int)h <= maxH) return f;
+  }
+  return F_MICRO5;
 }
 
 // ===========================================================================
@@ -3166,17 +3184,18 @@ static void drawGiftPlaque() {
 static void drawIdCard() {
   int W = display.width(), H = display.height();
 
-  // ---- Outer card border ----
-  display.drawRect(0, 0, W, H, GxEPD_BLACK);
+  // On this small e-paper surface, hierarchy wins over decoration: brand and
+  // status first, identity second, credentials last.
+  display.drawRoundRect(1, 1, W - 2, H - 2, 3, GxEPD_BLACK);
 
-  // ---- Header bar: solid black with brand and sleek battery meter ----
-  display.fillRect(1, 1, W - 2, 22, GxEPD_BLACK);
+  // ---- Brand/status bar ----
+  display.fillRoundRect(2, 2, W - 4, 20, 2, GxEPD_BLACK);
   textAt(CARD_ORG, F_HEAD, 10, 16, GxEPD_WHITE);
 
   // Apple-style micro battery capsule
   const int battW = 22, battH = 10;
   int battX = W - 10 - battW - 2;
-  int battY = 6;
+  int battY = 5;
   display.drawRoundRect(battX, battY, battW, battH, 2, GxEPD_WHITE);
   display.fillRect(battX + battW, battY + 3, 2, 4, GxEPD_WHITE); // terminal nub
 
@@ -3194,20 +3213,23 @@ static void drawIdCard() {
     textAt(pb, F_BOLD8, battX - pw - 6, 16, GxEPD_WHITE);
   }
 
-  // ---- Monogram tile: sleek rounded squircle, perfectly centered initials ----
-  int bx = 7, by = 28, bw = 60, bh = H - by - 6; // 60x88
+  // ---- Full-height monogram / artwork tile ----
+  // This is deliberately tall: it is the badge's custom-art area as well as
+  // its monogram, so it must be useful for a drawing rather than just initials.
+  int bx = 7, by = 28, bw = 60, bh = H - by - 6;
   display.fillRoundRect(bx, by, bw, bh, 6, GxEPD_BLACK);
   display.drawRoundRect(bx + 2, by + 2, bw - 4, bh - 4, 4, GxEPD_WHITE);
 
   char ini[4]; cardInitials(ini, sizeof(ini));
-  display.setFont(F_BANNER);
+  const GFXfont* monoFont = fitMonogram(ini, bw - 8, bh - 8);
+  display.setFont(monoFont);
   int16_t tx1, ty1; uint16_t tw, th;
   display.getTextBounds(ini, 0, 0, &tx1, &ty1, &tw, &th);
   display.setTextColor(GxEPD_WHITE);
   display.setCursor(bx + (bw - (int)tw) / 2 - tx1, by + (bh - (int)th) / 2 - ty1);
   display.print(ini);
 
-  // ---- Identity column (Right) with generous spacing ----
+  // ---- Identity column ----
   int x0 = bx + bw + 12;
   int idW = W - x0 - 8;
 
@@ -3229,8 +3251,8 @@ static void drawIdCard() {
     char yr[8]; snprintf(yr, sizeof(yr), "%d", 1900 + t.tm_year);
     int yw = (int)textW(yr, F_BOLD8);
     textAt(yr, F_BOLD8, x0 + idW - yw, 108, GxEPD_BLACK);
-    idMax = idW - yw - 8;                       // 8 px gutter, as in the list chrome
-    if (idMax < 16) idMax = 16;                 // degenerate, but never negative
+    idMax = idW - yw - 8;
+    if (idMax < 16) idMax = 16;
   }
   textAtFit(gCardId, F_BODY, x0, 108, idMax);
 }
