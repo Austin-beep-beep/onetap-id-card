@@ -3166,41 +3166,38 @@ static void drawGiftPlaque() {
 static void drawIdCard() {
   int W = display.width(), H = display.height();
 
-  // ---- outer border — 1 px inset from panel edge ----
+  // ---- Outer card border ----
   display.drawRect(0, 0, W, H, GxEPD_BLACK);
 
-  // ---- header bar: brand (left) + battery segmented bar (right) ----
+  // ---- Header bar: solid black with brand and sleek battery meter ----
   display.fillRect(1, 1, W - 2, 22, GxEPD_BLACK);
-  textAt(CARD_ORG, F_HEAD, 8, 15, GxEPD_WHITE);
+  textAt(CARD_ORG, F_HEAD, 10, 16, GxEPD_WHITE);
 
-  // Graphical segmented battery bar — 5 segments × 6 px wide × 8 px tall
-  const int SEG_N = 5, SEG_W = 6, SEG_H = 8, SEG_GAP = 1;
-  int barX = W - 8 - (SEG_N * (SEG_W + SEG_GAP) - SEG_GAP) - 4;
-  int barY = 7;
-  int filled = gCharging ? SEG_N : (gPct * SEG_N + 99) / 100;
-  filled = constrain(filled, 0, SEG_N);
-  int totalBarW = SEG_N * (SEG_W + SEG_GAP) - SEG_GAP;
-  display.drawRect(barX - 1, barY - 1, totalBarW + 2, SEG_H + 2, GxEPD_WHITE);
-  display.fillRect(barX + totalBarW + 1, barY + 2, 2, SEG_H - 4, GxEPD_WHITE);
-  for (int s = 0; s < SEG_N; ++s) {
-    int sx = barX + s * (SEG_W + SEG_GAP);
-    if (s < filled) display.fillRect(sx, barY, SEG_W, SEG_H, GxEPD_WHITE);
-    else            display.drawRect(sx, barY, SEG_W, SEG_H, GxEPD_WHITE);
-  }
+  // Apple-style micro battery capsule
+  const int battW = 22, battH = 10;
+  int battX = W - 10 - battW - 2;
+  int battY = 6;
+  display.drawRoundRect(battX, battY, battW, battH, 2, GxEPD_WHITE);
+  display.fillRect(battX + battW, battY + 3, 2, 4, GxEPD_WHITE); // terminal nub
+
   if (gCharging) {
-    int cx = barX + totalBarW / 2;
-    display.fillTriangle(cx + 2, barY, cx - 2, barY + 5, cx + 1, barY + 4, GxEPD_BLACK);
-    display.fillTriangle(cx + 3, barY + 4, cx - 1, barY + SEG_H, cx - 2, barY + 5, GxEPD_BLACK);
+    display.fillRect(battX + 2, battY + 2, battW - 4, battH - 4, GxEPD_WHITE);
+    // Lightning knockout centered in battery
+    int cx = battX + battW / 2;
+    display.fillTriangle(cx + 2, battY + 1, cx - 3, battY + 5, cx + 1, battY + 4, GxEPD_BLACK);
+    display.fillTriangle(cx + 2, battY + 4, cx - 2, battY + battH - 1, cx - 1, battY + 5, GxEPD_BLACK);
   } else {
-    char pb[6]; snprintf(pb, sizeof(pb), "%d%%", gPct);
-    int pw = textW(pb, F_BOLD8);
-    textAt(pb, F_BOLD8, barX - pw - 4, 15, GxEPD_WHITE);
+    int innerW = ((battW - 4) * constrain((int)gPct, 0, 100)) / 100;
+    if (innerW > 0) display.fillRect(battX + 2, battY + 2, innerW, battH - 4, GxEPD_WHITE);
+    char pb[8]; snprintf(pb, sizeof(pb), "%d%%", gPct);
+    int pw = (int)textW(pb, F_BOLD8);
+    textAt(pb, F_BOLD8, battX - pw - 6, 16, GxEPD_WHITE);
   }
 
-  // ---- monogram tile: filled black box with inverted initials ----
-  int bx = 6, by = 28, bw = 58, bh = H - by - 7;
-  display.fillRect(bx, by, bw, bh, GxEPD_BLACK);
-  display.drawRect(bx + 2, by + 2, bw - 4, bh - 4, GxEPD_WHITE);
+  // ---- Monogram tile: sleek rounded squircle, perfectly centered initials ----
+  int bx = 7, by = 28, bw = 60, bh = H - by - 6; // 60x88
+  display.fillRoundRect(bx, by, bw, bh, 6, GxEPD_BLACK);
+  display.drawRoundRect(bx + 2, by + 2, bw - 4, bh - 4, 4, GxEPD_WHITE);
 
   char ini[4]; cardInitials(ini, sizeof(ini));
   display.setFont(F_BANNER);
@@ -3210,48 +3207,44 @@ static void drawIdCard() {
   display.setCursor(bx + (bw - (int)tw) / 2 - tx1, by + (bh - (int)th) / 2 - ty1);
   display.print(ini);
 
-  // ---- identity block: right column ----
-  int x0 = bx + bw + 10;
-  int idW = W - x0 - 6;
+  // ---- Identity column (Right) with generous spacing ----
+  int x0 = bx + bw + 12;
+  int idW = W - x0 - 8;
 
-  // Name — largest font that fits
-  textAtFit(gCardName, fitName(gCardName, idW), x0, 50, idW);
+  // Name — largest fitting font
+  const GFXfont* nameFont = fitName(gCardName, idW);
+  textAtFit(gCardName, nameFont, x0, 52, idW, GxEPD_BLACK);
 
-  // Title — wrap onto second line if needed
-  const bool twoLine = (int)textW(gCardTitle, F_BOLD8) > idW;
-  drawWrapped(gCardTitle, F_BOLD8, x0, twoLine ? 64 : 72, idW, 14, 2);
+  // Title — comfortable leading and no overlap
+  const bool twoLine = (int)textW(gCardTitle, F_BODY) > idW;
+  drawWrapped(gCardTitle, F_BODY, x0, twoLine ? 66 : 72, idW, 13, 2);
 
-  // Double-rule divider
+  // Hairline section divider
   display.drawFastHLine(x0, 88, idW, GxEPD_BLACK);
-  display.drawFastHLine(x0, 89, idW, GxEPD_BLACK);
 
-  // ID left-aligned; year right-aligned (from RTC).
-  //
-  // Year FIRST, then the ID clipped against where it actually landed — the same
-  // order drawListCb uses, and for the same reason. The original reserved a flat
-  // 32 px for the year, but "2026" measures 42 px at F_BOLD8, so a badge ID long
-  // enough to use its full budget ran 10 px underneath the year. It happens to
-  // look fine with "ID-200" (60 px), which is exactly how this survives review:
-  // the bug is invisible until someone is issued a longer ID.
-  //
-  // When the clock has never been set there is no year, and then the ID gets the
-  // whole column rather than being clipped around something that isn't drawn.
+  // Bottom metadata shelf: Badge ID on left, Year on right
   int idMax = idW;
   if (gTimeQ != TQ_NONE) {
     struct tm t; localNow(t);
-    char yr[6]; snprintf(yr, sizeof(yr), "%d", 1900 + t.tm_year);
+    char yr[8]; snprintf(yr, sizeof(yr), "%d", 1900 + t.tm_year);
     int yw = (int)textW(yr, F_BOLD8);
-    textAt(yr, F_BOLD8, x0 + idW - yw, 107, GxEPD_BLACK);
+    textAt(yr, F_BOLD8, x0 + idW - yw, 108, GxEPD_BLACK);
     idMax = idW - yw - 8;                       // 8 px gutter, as in the list chrome
     if (idMax < 16) idMax = 16;                 // degenerate, but never negative
   }
-  textAtFit(gCardId, F_BODY, x0, 107, idMax);
+  textAtFit(gCardId, F_BODY, x0, 108, idMax);
 }
 static void drawBanner() {
+  display.drawRoundRect(0, 0, display.width(), display.height(), 4, GxEPD_BLACK);
   drawCentered("Onetap", F_BANNER, 58);
   drawCentered("LABS",   F_BANNER, 100);
 }
 static void drawAuth() {
+  int W = display.width(), H = display.height();
+  display.drawRoundRect(0, 0, W, H, 4, GxEPD_BLACK);
+  display.fillRoundRect(2, 2, W - 4, 20, 3, GxEPD_BLACK);
+  display.fillCircle(9, 12, 2, GxEPD_WHITE);
+  textAt(CARD_ORG, F_HEAD, 15, 16, GxEPD_WHITE);
 #ifdef BADGE_EDITION_GIFT
   // The team badge's mark says INTERNAL AUTH because that is what it is for.
   // On the gift it would be both meaningless and faintly cold, so the same
@@ -3259,8 +3252,8 @@ static void drawAuth() {
   drawCentered("Onetap Labs",  F_NAME12, 52);
   drawCentered("MADE BY HAND", F_BODY,   84);
 #else
-  drawCentered("Onetap Labs",   F_NAME12, 52);
-  drawCentered("INTERNAL AUTH", F_BODY,   84);
+  drawCentered("INTERNAL AUTH", F_NAME11, 62);
+  drawCentered("VERIFIED ACCESS", F_BODY, 94);
 #endif
 }
 // Track plus proportional thumb on the right edge. Shared by the list chrome and
