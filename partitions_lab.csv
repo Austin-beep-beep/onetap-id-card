@@ -1,0 +1,24 @@
+# OneTap "Labs Id" — LAB EDITION partition table (4 MB N4R8, the "R2" toolkit build)
+#
+# Only the esp32s3_n4r8_lab env uses this (board_build.partitions override). Every
+# other env keeps min_spiffs.csv and is byte-identical to before — see platformio.ini.
+#
+# WHAT CHANGED vs min_spiffs.csv, and WHY:
+#   The base table carries TWO 1.875 MB app slots (ota_0 + ota_1) for dashboard OTA.
+#   The Lab image is FLASHED BY HAND OVER USB and MUST NEVER ride the OTA channel
+#   (platformio.ini says so — a partition/PSRAM change that fails after a pull-OTA
+#   install cannot be recalled). So the second slot buys the Lab build nothing. We
+#   reclaim it: one 1.75 MB app slot (room for NimBLE + PN532 as those phases land)
+#   plus a ~2.1 MB LittleFS data region for DuckyScripts, NFC dumps, and PCAPs.
+#
+#   app0 keeps offset 0x10000 — identical to the base table — so `pio run -t upload`
+#   stays a drop-in: same bootloader/app offsets, only the layout past the app moves.
+#   nvs / otadata / coredump are left exactly where the base table has them, so NVS
+#   (settings, pairing token, high scores) survives a base<->lab reflash unmoved.
+#
+# Name,     Type, SubType,  Offset,   Size,     Flags
+nvs,        data, nvs,      0x9000,   0x5000,
+otadata,    data, ota,      0xe000,   0x2000,
+app0,       app,  ota_0,    0x10000,  0x1C0000,
+littlefs,   data, spiffs,   0x1D0000, 0x220000,
+coredump,   data, coredump, 0x3F0000, 0x10000,

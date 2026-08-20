@@ -57,6 +57,30 @@
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"      // rtc_gpio_* — holding a pull-up through deep sleep
 #include "soc/rtc_cntl_reg.h"
+#ifdef BADGE_EDITION_LAB
+// BadUSB. These come with the Arduino-ESP32 core under ARDUINO_USB_MODE=1. Guarded
+// so ONLY the Lab image links the HID stack — the team/gift builds stay a plain CDC
+// device. The device is COMPOSITE (CDC + HID): CDC is never dropped, so Serial, the
+// heartbeat, and `pio run -t upload` keep working while the HID interface is added
+// alongside. gKbd is the one keyboard instance; USB.begin() in setup() enumerates it.
+#include "USB.h"
+#include "USBHIDKeyboard.h"
+static USBHIDKeyboard gKbd;
+// On-flash storage (Phase 4). partitions_lab.csv carves a ~2.1 MB LittleFS region
+// out of the space the base table gives to the second OTA slot. DuckyScripts live in
+// /ducky/*.txt; NFC dumps and PCAPs get their own dirs as those phases land. Guarded
+// so only the Lab image links the FS — team/gift/release never mount a filesystem.
+#include <LittleFS.h>
+// Raw WiFi driver — the promiscuous monitor (Phase 5) needs esp_wifi_set_promiscuous
+// + the RX callback + esp_wifi_set_channel, which the Arduino WiFi wrapper doesn't
+// expose. Guarded to the Lab image; the sniffer runs the driver in NULL mode (no STA
+// association), so it never touches the connect path the rest of the firmware uses.
+#include "esp_wifi.h"
+// BLE observer (Phase 7). NimBLE, not Bluedroid — observer/scan only. Shares the
+// 2.4 GHz radio with WiFi, so BLE and the WiFi monitor are mutually exclusive
+// sessions (both go through radioAllowed()/gRadioUp). Lab image only.
+#include <NimBLEDevice.h>
+#endif
 
 // WiFi/OTA credentials are user-supplied and deliberately optional: without
 // include/secrets.h the firmware still builds and the network screen just says
@@ -493,8 +517,38 @@ enum State { ST_PAGES, ST_MENU, ST_SETTINGS, ST_QR, ST_I2C, ST_SYSINFO,
 #ifdef BADGE_EDITION_GIFT
              ST_GIFT,
 #endif
+             // Lab edition only: the security-tool screens, plus the one-time
+             // "authorized use" acknowledgment gate that stands in front of them.
+             // LAST in the enum for the same reason ST_GIFT is — compiling the Lab
+             // build out must renumber no other state, so the team image is
+             // unchanged to the byte and SCREENS[] stays aligned (the static_assert
+             // on ST_COUNT is what catches a misalignment).
+#ifdef BADGE_EDITION_LAB
+             ST_SEC_WIFI, ST_SEC_BLE, ST_SEC_SUBGHZ, ST_SEC_USB, ST_SEC_NFC,
+             ST_SEC_LEGAL,
+             // Phase 5: the promiscuous WiFi monitor, reached from the WiFi submenu
+             // (alongside the Phase-2 scanner). Appended so no existing Lab state
+             // renumbers.
+             ST_SEC_SNIFF,
+#endif
              ST_COUNT };
 static State gState = ST_PAGES;
+
+#ifdef BADGE_EDITION_LAB
+// Authorized-use acknowledgment. RAM-only and false at every boot on purpose:
+// re-prompting each power cycle is the honest posture for a tool that can sniff
+// and transmit — there is no "remember my consent" for that. Set true only after
+// the user confirms on ST_SEC_LEGAL; gates every disruptive Lab screen.
+static bool gLabAck = false;
+// Enter helpers reset each tool to a clean prompt on entry rather than showing a
+// stale result from a previous visit. Defined down with each tool; forward-
+// declared here so launchSelected() can call them.
+static void enterSecWifi();
+static void enterSecUsb();
+static void enterSecSniff();
+static void enterSecBle();
+static void enterSecNfc();
+#endif
 
 // Per-screen behaviour flags. SF_NO_SLEEP is the important one: light sleep would
 // freeze a running stopwatch and drop a WiFi session, so screens that own live
@@ -569,7 +623,17 @@ static void listMove(ListView& v, int delta, int rows = LIST_ROWS) {
 // ---- menu tree (two levels; a flat parent table is enough at this depth) ----
 enum MenuId : uint8_t { MENU_ROOT, MENU_GAMES, MENU_TOOLS, MENU_TTT,
                         // Tools split into categories — see MENUS[] for why.
-                        MENU_CARD, MENU_TIME, MENU_NET, MENU_SYS, MENU_COUNT };
+                        MENU_CARD, MENU_TIME, MENU_NET, MENU_SYS,
+                        // Lab edition only, and LAST before MENU_COUNT so building
+                        // the team image renumbers no existing menu.
+#ifdef BADGE_EDITION_LAB
+                        MENU_SEC,
+                        // WiFi's own submenu (Scan / Monitor) — the first Lab
+                        // subsystem to split out, exactly as the MENU_SEC comment
+                        // anticipated. Still LAB-only, so the team image is unmoved.
+                        MENU_SEC_WIFI,
+#endif
+                        MENU_COUNT };
 static void openMenu(MenuId id = MENU_ROOT);
 static void leaveState();
 // `parent` is where LEFT/HOME and the "< Back" row go from here. It used to be
@@ -585,6 +649,13 @@ struct MenuDef { const char* title; const char* const* items; int8_t n; MenuId p
 // so nothing below it renumbers.
 #ifdef BADGE_EDITION_GIFT
 static const char* const ITEMS_ROOT[]  = { "About This Gift", "Games", "Tools", "Settings",
+                                           "Back to Card" };
+#elif defined(BADGE_EDITION_LAB)
+// One extra row — "Lab" — sits between Tools and Settings, so the two rows below
+// it renumber but nothing above does. launchSelected()'s MENU_ROOT case keys off
+// RootRow (below) rather than bare indices precisely so this insertion is a
+// one-line change and not a hunt for every shifted number.
+static const char* const ITEMS_ROOT[]  = { "Pipeline", "Games", "Tools", "Lab", "Settings",
                                            "Back to Card" };
 #else
 static const char* const ITEMS_ROOT[]  = { "Pipeline", "Games", "Tools", "Settings",
@@ -666,6 +737,17 @@ static const char* const ITEMS_NET[]   = { "Wi-Fi Setup", "WiFi / OTA",
 // Anything that reports on the hardware.
 static const char* const ITEMS_SYS[]   = { "System Info", "CPU & Memory",
                                            "Battery Detail", "Qwiic Scan", "< Back" };
+#ifdef BADGE_EDITION_LAB
+// The Lab category chooser. Order follows the build priority (WiFi and BadUSB are
+// the first tools to gain real functionality); each row opens a placeholder screen
+// for now. Ordering is deliberate, not alphabetical, matching ITEMS_TOOLS.
+static const char* const ITEMS_SEC[]   = { "WiFi", "Bluetooth", "Sub-GHz",
+                                           "BadUSB", "NFC / RFID", "< Back" };
+// WiFi's submenu: the passive AP scanner (Phase 2) and the promiscuous monitor
+// (Phase 5). Fits one screen, so it keeps the no-scroll assert the Tools categories
+// carry. The handshake/PMKID park-on-channel tool slots in here as a third row later.
+static const char* const ITEMS_SEC_WIFI[] = { "Scan APs", "Monitor", "< Back" };
+#endif
 
 // Counts derive from the arrays. They used to be written out three times — here,
 // in gMenuView below, and in the launchSelected switch — and adding one item
@@ -686,6 +768,19 @@ enum NetRow  : int {
   NR_BACK, NR_COUNT
 };
 enum SysRow  : int { SR_SYSINFO, SR_HWINFO, SR_BATTADV, SR_I2C, SR_BACK, SR_COUNT };
+#ifdef BADGE_EDITION_LAB
+// Root gains a "Lab" row on this edition; naming the indices keeps launchSelected
+// off bare numbers so the insertion can't silently re-point Settings/Back.
+enum RootRow : int { ROOT_PIPELINE, ROOT_GAMES, ROOT_TOOLS, ROOT_LAB, ROOT_SETTINGS,
+                     ROOT_BACK, ROOT_COUNT };
+// The Lab category itself. Six rows — one over LIST_ROWS — so unlike the Tools
+// categories this one scrolls; listMove()'s window already handles that, and the
+// sixth row is "< Back" (which HOME also does), so in practice the wrap is cheap.
+// No `<= LIST_ROWS` assert here for that reason; it was a fits-on-one-screen
+// nicety for the Tools split, not an invariant.
+enum SecRow  : int { SC_WIFI, SC_BLE, SC_SUBGHZ, SC_USB, SC_NFC, SC_BACK, SC_COUNT };
+enum SecWifiRow : int { SW_SCAN, SW_MON, SW_BACK, SW_COUNT };
+#endif
 
 static_assert(TL_COUNT == NELEM(ITEMS_TOOLS), "ToolRow must match ITEMS_TOOLS");
 static_assert(CR_COUNT == NELEM(ITEMS_CARD),  "CardRow must match ITEMS_CARD");
@@ -693,6 +788,12 @@ static_assert(TR_COUNT == NELEM(ITEMS_TIME),  "TimeRow must match ITEMS_TIME");
 static_assert(NR_COUNT == NELEM(ITEMS_NET),   "NetRow must match ITEMS_NET");
 static_assert(SR_COUNT == NELEM(ITEMS_SYS),   "SysRow must match ITEMS_SYS");
 static_assert(GM_COUNT == NELEM(ITEMS_GAMES), "GameRow must match ITEMS_GAMES");
+#ifdef BADGE_EDITION_LAB
+static_assert(ROOT_COUNT == NELEM(ITEMS_ROOT), "RootRow must match ITEMS_ROOT (Lab)");
+static_assert(SC_COUNT   == NELEM(ITEMS_SEC),  "SecRow must match ITEMS_SEC");
+static_assert(SW_COUNT   == NELEM(ITEMS_SEC_WIFI), "SecWifiRow must match ITEMS_SEC_WIFI");
+static_assert(SW_COUNT   <= LIST_ROWS, "WiFi submenu must fit without scrolling");
+#endif
 // Every category must fit the visible window, or the point of splitting Tools
 // up is lost — you would be back to scrolling, just one level deeper.
 static_assert(CR_COUNT <= LIST_ROWS, "Card category must fit without scrolling");
@@ -709,6 +810,10 @@ static const MenuDef MENUS[MENU_COUNT] = {
   { "TIME",        ITEMS_TIME,  NELEM(ITEMS_TIME),  MENU_TOOLS },
   { "NETWORK",     ITEMS_NET,   NELEM(ITEMS_NET),   MENU_TOOLS },
   { "SYSTEM",      ITEMS_SYS,   NELEM(ITEMS_SYS),   MENU_TOOLS },
+#ifdef BADGE_EDITION_LAB
+  { "LAB",         ITEMS_SEC,      NELEM(ITEMS_SEC),      MENU_ROOT },   // 6 rows, scrolls
+  { "WIFI",        ITEMS_SEC_WIFI, NELEM(ITEMS_SEC_WIFI), MENU_SEC  },
+#endif
 };
 static MenuId   gMenuId = MENU_ROOT;
 // Selection/scroll persist per menu, so stepping back up lands where you left.
@@ -1450,10 +1555,12 @@ static const char* i2cName(uint8_t a) {
     case 0x1C: case 0x1E: return "LSM303 / MMA";
     case 0x20: case 0x21:
     case 0x22: case 0x23: return "PCF8574 GPIO";
+    case 0x24: return "PN532 NFC";        // R2 Lab: 13.56 MHz reader on Qwiic
     case 0x27: return "PCF8574 / LCD";
     case 0x29: return "VL53L0X / TSL2591";
     case 0x38: return "AHT20 / touch";
     case 0x39: return "APDS9960";
+    case 0x36: return "MAX17048 gauge";   // R2 Lab: I2C fuel gauge (radio-independent SoC)
     case 0x3C: case 0x3D: return "SSD1306 OLED";
     case 0x40: return "INA219 / SHT31";
     case 0x44: case 0x45: return "SHT3x";
@@ -5155,15 +5262,30 @@ static void launchSelected() {
   int sel = gMenuView[gMenuId].sel;
   switch (gMenuId) {
     case MENU_ROOT:
-#ifdef BADGE_EDITION_GIFT
+#if defined(BADGE_EDITION_GIFT)
       if      (sel == 0) { gGiftCard = 0; gotoState(ST_GIFT); }
-#else
-      if      (sel == 0) { gPipeView.sel = gPipeView.top = 0; gotoState(ST_PIPELINE); }
-#endif
       else if (sel == 1) openMenu(MENU_GAMES);
       else if (sel == 2) openMenu(MENU_TOOLS);
       else if (sel == 3) gotoState(ST_SETTINGS);
       else               gotoPage(0);
+#elif defined(BADGE_EDITION_LAB)
+      switch (sel) {
+        case ROOT_PIPELINE: gPipeView.sel = gPipeView.top = 0; gotoState(ST_PIPELINE); break;
+        case ROOT_GAMES:    openMenu(MENU_GAMES); break;
+        case ROOT_TOOLS:    openMenu(MENU_TOOLS); break;
+        // Gated: the first Lab entry each boot lands on the authorized-use screen;
+        // once acknowledged (gLabAck) it opens straight to the tool chooser.
+        case ROOT_LAB:      if (!gLabAck) gotoState(ST_SEC_LEGAL); else openMenu(MENU_SEC); break;
+        case ROOT_SETTINGS: gotoState(ST_SETTINGS); break;
+        default:            gotoPage(0); break;
+      }
+#else
+      if      (sel == 0) { gPipeView.sel = gPipeView.top = 0; gotoState(ST_PIPELINE); }
+      else if (sel == 1) openMenu(MENU_GAMES);
+      else if (sel == 2) openMenu(MENU_TOOLS);
+      else if (sel == 3) gotoState(ST_SETTINGS);
+      else               gotoPage(0);
+#endif
       break;
     case MENU_GAMES:
       switch (sel) {
@@ -5238,6 +5360,30 @@ static void launchSelected() {
         default:         openMenu(MENUS[MENU_SYS].parent); break;
       }
       break;
+
+#ifdef BADGE_EDITION_LAB
+    case MENU_SEC:
+      // Each row opens a single placeholder screen for now; later phases split the
+      // richer subsystems (WiFi, NFC) into their own submenus following this same
+      // pattern. gLabAck is already true here — the legal gate is passed before the
+      // menu is ever reachable.
+      switch (sel) {
+        case SC_WIFI:   openMenu(MENU_SEC_WIFI);  break;   // Scan / Monitor submenu
+        case SC_BLE:    enterSecBle();            break;
+        case SC_SUBGHZ: gotoState(ST_SEC_SUBGHZ); break;
+        case SC_USB:    enterSecUsb();            break;
+        case SC_NFC:    enterSecNfc();            break;
+        default:        openMenu(MENUS[MENU_SEC].parent); break;
+      }
+      break;
+    case MENU_SEC_WIFI:
+      switch (sel) {
+        case SW_SCAN: enterSecWifi();  break;   // Phase 2 passive AP sweep
+        case SW_MON:  enterSecSniff(); break;   // Phase 5 promiscuous monitor
+        default:      openMenu(MENUS[MENU_SEC_WIFI].parent); break;
+      }
+      break;
+#endif
 
     default: break;
   }
@@ -5932,6 +6078,656 @@ static void keyTimer(int idx, bool) {
   else if (idx == B_DOWN)  { tmAdjust(tmRemainMs >  60000 ? -60 : -10); renderGame(); }
 }
 
+#ifdef BADGE_EDITION_LAB
+// ===========================================================================
+//  Lab edition — security multi-tool  (Phase 1: scaffolding)
+// ===========================================================================
+// The menu, the states, and the authorized-use gate are wired end to end here;
+// each tool screen is a labelled placeholder for now. Real RX/TX lands subsystem
+// by subsystem in later phases, each hanging its engine off src/lab/*.cpp behind
+// this same BADGE_EDITION_LAB guard, and following the exact add-a-tool pattern
+// (State -> SCREENS[] row -> ITEMS_/row enum -> launchSelected case).
+
+// The black title bar every Lab tool wears, matching drawSysInfo()'s chrome.
+static void secHeader(const char* title) {
+  int W = display.width();
+  display.fillRect(0, 0, W, 22, GxEPD_BLACK);
+  textAt(title, F_HEAD, 8, 15, GxEPD_WHITE);
+  textAt("LAB", F_BOLD8, W - 8 - (int)textW("LAB", F_BOLD8), 15, GxEPD_WHITE);
+}
+// A placeholder tool screen: header + the tool's scope + a "not yet" line.
+static void secStub(const char* title, const char* scope) {
+  secHeader(title);
+  drawCentered(scope, F_BODY, 66);
+  drawCentered("not yet implemented", F_BOLD8, 90);
+}
+// Sub-GHz stays a real stub on this board: the CC1101 it needs sits on a dedicated
+// SPI chip-select that R2 routes and N4R8 does not — there is no bus here to probe,
+// so anything past this screen would be untestable fiction until the board exists.
+static void drawSecSubghz() {
+  secHeader("SUB-GHZ");
+  drawCentered("Needs R2 hardware", F_BOLD8, 52);
+  drawCentered("CC1101 433 MHz", F_BODY, 74);
+  drawCentered("not on this board", F_BOLD8, 96);
+}
+static void keySecStub(int idx, bool) {
+  if (idx == B_HOME || idx == B_LEFT) openMenu(MENU_SEC);
+}
+
+// ---- WiFi scanner (Phase 2) ------------------------------------------------
+// The first Lab tool with real teeth, and deliberately the gentlest: a passive
+// 2.4 GHz sweep that associates with nothing. It reuses radioBegin()'s battery
+// gate and the gRadioUp bookkeeping (so battRead() backs off ADC2 and the loop
+// won't sleep mid-scan), but NOT its connect path — there are no creds and no
+// WebServer here, only WiFi.scanNetworks(). Capture-then-review: the sweep blocks
+// with "Scanning..." on the glass, then the radio goes back down BEFORE the result
+// list is painted, so a panel refresh never overlaps radio draw on the 50 mAh rail.
+struct WScanAp { char ssid[24]; int8_t rssi; uint8_t ch; uint8_t enc; };
+static WScanAp  gWscan[32];
+static int      gWscanN = 0;         // -1 = never scanned this visit
+static bool     gWscanBusy = false;  // true only while the blocking sweep runs
+static ListView gWscanView = { 0, 0, 0 };
+
+static const char* wEnc(uint8_t e) {
+  switch (e) {
+    case WIFI_AUTH_OPEN:            return "OPEN";
+    case WIFI_AUTH_WEP:             return "WEP";
+    case WIFI_AUTH_WPA_PSK:         return "WPA";
+    case WIFI_AUTH_WPA2_PSK:        return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK:    return "WPA2";
+    case WIFI_AUTH_WPA3_PSK:        return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK:   return "WPA3";
+    case WIFI_AUTH_WPA2_ENTERPRISE: return "ENT";
+    default:                        return "?";
+  }
+}
+// Runs the sweep, copies the results into our own store (so the radio can go down
+// before we ever paint them), strongest first. Returns the count, or a negative:
+// -1 battery too low, -2 radio/scan error.
+static int wscanRun() {
+  battRead();                                  // last good read before ADC2 goes away
+  if (!radioAllowed()) return -1;
+  gRadioUp = true; gBattStale = true;          // set BEFORE the radio so battRead() backs off
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_11dBm);           // an RX sweep needs no TX headroom
+  int n = WiFi.scanNetworks(/*async=*/ false, /*show_hidden=*/ true);
+  int kept = 0;
+  for (int i = 0; i < n && kept < (int)(sizeof(gWscan) / sizeof(gWscan[0])); ++i) {
+    WScanAp& a = gWscan[kept++];
+    snprintf(a.ssid, sizeof(a.ssid), "%s", WiFi.SSID(i).c_str());   // "" = hidden
+    a.rssi = (int8_t)WiFi.RSSI(i);
+    a.ch   = (uint8_t)WiFi.channel(i);
+    a.enc  = (uint8_t)WiFi.encryptionType(i);
+  }
+  WiFi.scanDelete();
+  WiFi.mode(WIFI_OFF);
+  // Mirror radioEnd()'s rebound handling: clearing gVbatPrev stops the rail's
+  // recovery from being misread as "charging".
+  gRadioUp = false; gVbatPrev = 0; gBattStale = false;
+  battRead();
+  // Strongest first — a scanner people read top-down should lead with the AP that
+  // matters. n is tiny (<=32), so an insertion pass is cheaper than pulling in a
+  // sort header.
+  for (int i = 1; i < kept; ++i) {
+    WScanAp t = gWscan[i]; int j = i - 1;
+    while (j >= 0 && gWscan[j].rssi < t.rssi) { gWscan[j + 1] = gWscan[j]; --j; }
+    gWscan[j + 1] = t;
+  }
+  return (n < 0) ? -2 : kept;
+}
+
+static const char* wifiRowLabel(int i, char* b, size_t n) {
+  snprintf(b, n, "%s", gWscan[i].ssid[0] ? gWscan[i].ssid : "(hidden)");
+  return b;
+}
+static const char* wifiRowValue(int i, char* b, size_t n) {
+  snprintf(b, n, "%d c%d %s", (int)gWscan[i].rssi, (int)gWscan[i].ch, wEnc(gWscan[i].enc));
+  return b;
+}
+static void drawSecWifi() {
+  if (gWscanBusy) {                            // painted before the blocking sweep
+    secHeader("WIFI");
+    drawCentered("Scanning 2.4 GHz...", F_BODY, 66);
+    return;
+  }
+  if (gWscanN < 0) {                           // not scanned yet this visit
+    secHeader("WIFI");
+    drawCentered("Passive AP sweep", F_BOLD8, 52);
+    drawCentered("RIGHT = scan", F_BODY, 84);
+    return;
+  }
+  if (gWscanN == 0) {                          // scanned, nothing heard
+    secHeader("WIFI");
+    drawCentered("No networks found", F_BODY, 60);
+    drawCentered("RIGHT = rescan", F_BOLD8, 88);
+    return;
+  }
+  char hint[16];
+  snprintf(hint, sizeof(hint), "%d found", gWscanN);
+  drawListCb("WIFI", gWscanView, hint, wifiRowLabel, wifiRowValue);
+}
+static void keySecWifi(int idx, bool) {
+  if (idx == B_HOME || idx == B_LEFT) { openMenu(MENU_SEC_WIFI); return; }
+  if (idx == B_RIGHT) {                        // scan / rescan
+    gWscanBusy = true; renderGame();           // show "Scanning..." while the radio is still off
+    int r = wscanRun();                        // blocks ~2-4 s; radio down again on return
+    gWscanBusy = false;
+    gWscanN = (r < 0) ? 0 : r;                 // both error paths land on the empty screen
+    gWscanView = { 0, 0, (int8_t)gWscanN };
+    renderUI();                                // crisp full refresh for the result list
+    return;
+  }
+  if (gWscanN > 0 && (idx == B_UP || idx == B_DOWN)) {
+    listMove(gWscanView, idx == B_DOWN ? +1 : -1);
+    renderMenuMove();
+  }
+}
+static void enterSecWifi() { gWscanN = -1; gWscanView = { 0, 0, 0 }; gotoState(ST_SEC_WIFI); }
+
+// ---- WiFi promiscuous monitor (Phase 5) ------------------------------------
+// One step past the passive scanner: the radio runs in promiscuous mode and every
+// 802.11 frame in the air lands in wmonRxCb. Same rail discipline as the scanner —
+// a blocking, timed capture window with the panel frozen on "Sniffing...", then the
+// radio comes DOWN before the counters paint, so a refresh never overlaps radio draw
+// on the 50 mAh cell. RX-only (never associates, TX power held low), and the frame
+// classifier is a PURE function so it drops into the host UBSan harness verbatim.
+struct WmonStat {
+  uint32_t beacon, probe, deauth, data, eapol;
+  uint8_t  bssids[32][6];   // unique AP BSSIDs heard (beacons + probe responses)
+  int      nbssid;
+};
+static WmonStat gWmon = {};
+
+// The classifier, kept free of any esp_wifi type so the harness can exercise its
+// bounds handling on hostile/truncated frames. `p`/`len` are the raw 802.11 MPDU.
+enum { WM_NONE = 0, WM_BEACON, WM_PROBE, WM_DEAUTH, WM_DATA };
+struct WmonClass { uint8_t kind; uint8_t eapol; const uint8_t* bssid; };
+static WmonClass wmonClassify(const uint8_t* p, int len) {
+  WmonClass c = { WM_NONE, 0, nullptr };
+  if (len < 24) return c;                        // shorter than the smallest header
+  uint8_t type = (p[0] >> 2) & 0x3;
+  uint8_t sub  = (p[0] >> 4) & 0xF;
+  bool toDS = p[1] & 0x01, fromDS = p[1] & 0x02;
+  if (type == 0) {                               // management
+    switch (sub) {
+      case 8:  c.kind = WM_BEACON; c.bssid = p + 16; break;   // addr3 = AP BSSID
+      case 5:  c.kind = WM_PROBE;  c.bssid = p + 16; break;   // probe RESPONSE (from AP)
+      case 4:  c.kind = WM_PROBE;                    break;   // probe REQUEST (addr3 broadcast)
+      case 10:
+      case 12: c.kind = WM_DEAUTH;                   break;   // disassoc / deauth
+      default: break;
+    }
+    return c;
+  }
+  if (type == 2) {                               // data
+    c.kind = WM_DATA;
+    int hdr = 24;
+    if (toDS && fromDS) hdr += 6;                // 4-address frame carries addr4
+    if (sub & 0x08)     hdr += 2;                // QoS data has the 2-byte QoS ctl
+    // LLC/SNAP ethertype sits 6 bytes into the SNAP header; 0x888E == EAPOL, i.e.
+    // a WPA handshake frame — the thing a handshake capture is actually after.
+    if (len >= hdr + 8 && p[hdr + 6] == 0x88 && p[hdr + 7] == 0x8E) c.eapol = 1;
+    return c;
+  }
+  return c;                                      // control frames etc. → ignored
+}
+
+// --- wmon device engine (esp_wifi) ---
+static void wmonAddBssid(const uint8_t* b) {
+  if (!b) return;
+  for (int i = 0; i < gWmon.nbssid; ++i)
+    if (!memcmp(gWmon.bssids[i], b, 6)) return;
+  if (gWmon.nbssid < (int)(sizeof(gWmon.bssids) / 6))
+    memcpy(gWmon.bssids[gWmon.nbssid++], b, 6);
+}
+// Runs in the WiFi task. Kept to a classify + a few increments; the unique-BSSID
+// table is touched only here, and the main task reads gWmon only after promiscuous
+// is turned back off (a happens-before barrier), so no locking is needed.
+static void wmonRxCb(void* buf, wifi_promiscuous_pkt_type_t type) {
+  (void)type;
+  const wifi_promiscuous_pkt_t* pkt = (const wifi_promiscuous_pkt_t*)buf;
+  WmonClass c = wmonClassify(pkt->payload, pkt->rx_ctrl.sig_len);
+  switch (c.kind) {
+    case WM_BEACON: gWmon.beacon++; break;
+    case WM_PROBE:  gWmon.probe++;  break;
+    case WM_DEAUTH: gWmon.deauth++; break;
+    case WM_DATA:   gWmon.data++;   break;
+    default: break;
+  }
+  if (c.eapol) gWmon.eapol++;
+  if (c.bssid) wmonAddBssid(c.bssid);
+}
+
+static const uint32_t SNIFF_MS = 8000;    // one blocking capture window
+static const uint32_t SNIFF_DWELL_MS = 300;
+static int      gSniffN = -1;             // -1 = not run this visit; else total frames
+static bool     gSniffBusy = false;
+static bool     gSniffLowBat = false;
+
+// Blocks for SNIFF_MS, hopping channels 1..13. Returns total frames, or -1 if the
+// battery gate refuses. Mirrors wscanRun()'s radio bring-up/tear-down exactly.
+static int wmonRun() {
+  battRead();
+  if (!radioAllowed()) return -1;
+  memset(&gWmon, 0, sizeof(gWmon));
+  gRadioUp = true; gBattStale = true;            // set BEFORE the radio, like radioBegin
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);                           // starts the driver; we never associate
+  WiFi.setTxPower(WIFI_POWER_11dBm);             // RX-only, so hold TX headroom low
+  esp_wifi_set_promiscuous(true);
+  wifi_promiscuous_filter_t filt;
+  filt.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA;
+  esp_wifi_set_promiscuous_filter(&filt);        // skip control frames — less cb load
+  esp_wifi_set_promiscuous_rx_cb(&wmonRxCb);
+  uint32_t start = millis(), lastHop = start;
+  int ch = 1;
+  esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+  while (millis() - start < SNIFF_MS) {
+    if (millis() - lastHop >= SNIFF_DWELL_MS) {
+      if (++ch > 13) ch = 1;
+      esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+      lastHop = millis();
+    }
+    delay(10);
+  }
+  esp_wifi_set_promiscuous_rx_cb(nullptr);
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_OFF);
+  gRadioUp = false; gVbatPrev = 0; gBattStale = false;
+  battRead();
+  return (int)(gWmon.beacon + gWmon.probe + gWmon.deauth + gWmon.data);
+}
+
+static void drawSecSniff() {
+  secHeader("MONITOR");
+  if (gSniffBusy)  { drawCentered("Sniffing 2.4 GHz...", F_BODY, 66); return; }
+  if (gSniffLowBat){ drawCentered("Battery low", F_BODY, 56);
+                     drawCentered("plug in USB", F_BOLD8, 80); return; }
+  if (gSniffN < 0) { drawCentered("Promiscuous sweep", F_BOLD8, 52);
+                     drawCentered("RIGHT = 8s capture", F_BODY, 84); return; }
+  char l[24];
+  snprintf(l, sizeof l, "APs %d",   gWmon.nbssid);          textAt(l, F_BOLD8, 8,   44);
+  snprintf(l, sizeof l, "Bcn %u",   (unsigned)gWmon.beacon); textAt(l, F_BOLD8, 132, 44);
+  snprintf(l, sizeof l, "Prb %u",   (unsigned)gWmon.probe);  textAt(l, F_BOLD8, 8,   64);
+  snprintf(l, sizeof l, "Data %u",  (unsigned)gWmon.data);   textAt(l, F_BOLD8, 132, 64);
+  snprintf(l, sizeof l, "Deauth %u",(unsigned)gWmon.deauth); textAt(l, F_BOLD8, 8,   84);
+  snprintf(l, sizeof l, "EAPOL %u", (unsigned)gWmon.eapol);  textAt(l, F_BOLD8, 132, 84);
+  drawCentered("RIGHT = again", F_BODY, 106);
+}
+static void keySecSniff(int idx, bool) {
+  if (idx == B_HOME || idx == B_LEFT) { openMenu(MENU_SEC_WIFI); return; }
+  if (idx == B_RIGHT) {
+    gSniffBusy = true; gSniffLowBat = false; renderGame();   // freeze panel, radio still off
+    int r = wmonRun();                                       // blocks ~8 s; radio down on return
+    gSniffBusy = false;
+    gSniffLowBat = (r < 0);
+    gSniffN = (r < 0) ? 0 : r;
+    renderUI();                                              // crisp full refresh for the counts
+  }
+}
+static void enterSecSniff() { gSniffN = -1; gSniffLowBat = false; gWmon = WmonStat{}; gotoState(ST_SEC_SNIFF); }
+
+// ---- BLE scanner + AirTag/tracker detect (Phase 7) -------------------------
+// Observer role via NimBLE: a timed passive-then-active scan, capture-then-review
+// like the WiFi tools (radio DOWN before the list paints). Uses the same 2.4 GHz
+// radio, so it shares radioAllowed()/gRadioUp and is mutually exclusive with the
+// WiFi monitor. The interesting bit is tracker detection: Apple's Find My network
+// beacons an "offline finding" advert (company 0x004C, type 0x12) — an AirTag (or
+// any Find My tag) separated from its owner. Flagging those is the legitimate,
+// defensive use — "is something tracking me?" — not spoofing anything.
+enum { BF_APPLE = 1, BF_FINDMY = 2 };
+struct BleDev { char name[18]; char mac[18]; int8_t rssi; uint8_t flags; };
+static BleDev  gBle[24];
+static int     gBleN = -1;        // -1 = not scanned this visit
+static bool    gBleBusy = false;
+static bool    gBleLowBat = false;
+static ListView gBleView = { 0, 0, 0 };
+
+// Pure classifier over a BLE manufacturer-data blob (the bytes after the 0xFF AD
+// type): first two bytes are the company id little-endian. Kept free of NimBLE so
+// the harness can fuzz its bounds. Returns a BF_* bitmask.
+static uint8_t bleClassifyMfg(const uint8_t* md, int len) {
+  if (!md || len < 2) return 0;
+  uint16_t company = (uint16_t)md[0] | ((uint16_t)md[1] << 8);
+  if (company != 0x004C) return 0;               // not Apple
+  uint8_t f = BF_APPLE;
+  // Apple continuity messages: md[2] = type, md[3] = length. 0x12 == offline
+  // finding (Find My / AirTag). Guard the read.
+  if (len >= 4 && md[2] == 0x12) f |= BF_FINDMY;
+  return f;
+}
+
+static void bleAdd(const char* name, const char* mac, int8_t rssi, uint8_t flags) {
+  for (int i = 0; i < gBleN && i < (int)(sizeof(gBle)/sizeof(gBle[0])); ++i)
+    if (!strcmp(gBle[i].mac, mac)) {             // dedup by MAC, keep the strongest
+      if (rssi > gBle[i].rssi) gBle[i].rssi = rssi;
+      gBle[i].flags |= flags;
+      return;
+    }
+  if (gBleN >= (int)(sizeof(gBle)/sizeof(gBle[0]))) return;
+  BleDev& d = gBle[gBleN++];
+  snprintf(d.name, sizeof(d.name), "%s", (name && name[0]) ? name : "(no name)");
+  snprintf(d.mac,  sizeof(d.mac),  "%s", mac);
+  d.rssi = rssi; d.flags = flags;
+}
+
+static const uint32_t BLE_SCAN_S = 6;
+// Blocks ~6 s while NimBLE scans, copies results into gBle (so the radio drops
+// before the list paints), strongest first. Returns count, or -1 low battery.
+static int bscanRun() {
+  battRead();
+  if (!radioAllowed()) return -1;
+  gBleN = 0;
+  gRadioUp = true; gBattStale = true;
+  NimBLEDevice::init("");
+  NimBLEScan* scan = NimBLEDevice::getScan();
+  scan->setActiveScan(true);                     // ask for scan responses (names)
+  scan->setInterval(100);
+  scan->setWindow(90);
+  NimBLEScanResults res = scan->start(BLE_SCAN_S, false);
+  for (int i = 0; i < res.getCount(); ++i) {
+    NimBLEAdvertisedDevice d = res.getDevice(i);
+    uint8_t flags = 0;
+    if (d.haveManufacturerData()) {
+      std::string md = d.getManufacturerData();
+      flags = bleClassifyMfg((const uint8_t*)md.data(), (int)md.size());
+    }
+    const char* nm = d.haveName() ? d.getName().c_str() : "";
+    bleAdd(nm, d.getAddress().toString().c_str(), (int8_t)d.getRSSI(), flags);
+  }
+  scan->clearResults();
+  NimBLEDevice::deinit(true);                     // frees the controller — RAM back
+  gRadioUp = false; gVbatPrev = 0; gBattStale = false;
+  battRead();
+  for (int i = 1; i < gBleN; ++i) {              // strongest first
+    BleDev t = gBle[i]; int j = i - 1;
+    while (j >= 0 && gBle[j].rssi < t.rssi) { gBle[j + 1] = gBle[j]; --j; }
+    gBle[j + 1] = t;
+  }
+  return gBleN;
+}
+
+static const char* bleRowLabel(int i, char* b, size_t n) {
+  // A tracker gets a leading "!" so it stands out in the list at a glance.
+  snprintf(b, n, "%s%s", (gBle[i].flags & BF_FINDMY) ? "! " : "", gBle[i].name);
+  return b;
+}
+static const char* bleRowValue(int i, char* b, size_t n) {
+  const char* tag = (gBle[i].flags & BF_FINDMY) ? "FindMy"
+                  : (gBle[i].flags & BF_APPLE)  ? "Apple" : "";
+  snprintf(b, n, "%d %s", (int)gBle[i].rssi, tag);
+  return b;
+}
+static void drawSecBle() {
+  if (gBleBusy)   { secHeader("BLUETOOTH"); drawCentered("Scanning BLE...", F_BODY, 66); return; }
+  if (gBleLowBat) { secHeader("BLUETOOTH"); drawCentered("Battery low", F_BODY, 56);
+                    drawCentered("plug in USB", F_BOLD8, 80); return; }
+  if (gBleN < 0)  { secHeader("BLUETOOTH"); drawCentered("Scan + tracker check", F_BOLD8, 52);
+                    drawCentered("RIGHT = 6s scan", F_BODY, 84); return; }
+  if (gBleN == 0) { secHeader("BLUETOOTH"); drawCentered("No devices found", F_BODY, 60);
+                    drawCentered("RIGHT = rescan", F_BOLD8, 88); return; }
+  char hint[16];
+  snprintf(hint, sizeof hint, "%d dev", gBleN);
+  drawListCb("BLUETOOTH", gBleView, hint, bleRowLabel, bleRowValue);
+}
+static void keySecBle(int idx, bool) {
+  if (idx == B_HOME || idx == B_LEFT) { openMenu(MENU_SEC); return; }
+  if (idx == B_RIGHT) {
+    gBleBusy = true; gBleLowBat = false; renderGame();
+    int r = bscanRun();
+    gBleBusy = false;
+    gBleLowBat = (r < 0);
+    gBleN = (r < 0) ? 0 : r;
+    gBleView = { 0, 0, (int8_t)gBleN };
+    renderUI();
+    return;
+  }
+  if (gBleN > 0 && (idx == B_UP || idx == B_DOWN)) {
+    listMove(gBleView, idx == B_DOWN ? +1 : -1);
+    renderMenuMove();
+  }
+}
+static void enterSecBle() { gBleN = -1; gBleLowBat = false; gBleView = { 0, 0, 0 }; gotoState(ST_SEC_BLE); }
+
+// ---- NFC / RFID — PN532 presence (Phase 6) ---------------------------------
+// The PN532 rides the existing Qwiic I2C bus (GPIO8/9) at 0x24, the same bus
+// i2cScan() already walks — so unlike sub-GHz, this tool is REAL on the current
+// board: plug a PN532 breakout into the Qwiic port and it is detected. Read/write/
+// emulate need the Adafruit_PN532 driver and land when a reader is actually present
+// (R2 populates one); until then this honestly reports whether one is attached,
+// which is the only thing that can be verified without the chip.
+enum { NF_IDLE, NF_PRESENT, NF_ABSENT };
+static int gNfcState = NF_IDLE;
+static bool nfcProbe() {                         // true if a PN532 answers on Qwiic
+  Wire.beginTransmission(0x24);
+  return Wire.endTransmission() == 0;
+}
+static void drawSecNfc() {
+  secHeader("NFC / RFID");
+  if (gNfcState == NF_IDLE) {
+    drawCentered("13.56 MHz reader", F_BOLD8, 52);
+    drawCentered("RIGHT = detect", F_BODY, 84);
+    return;
+  }
+  if (gNfcState == NF_PRESENT) {
+    drawCentered("PN532 detected", F_BODY, 52);
+    drawCentered("on Qwiic 0x24", F_BOLD8, 72);
+    drawCentered("read/write: R2", F_BOLD8, 96);
+    return;
+  }
+  drawCentered("No reader on Qwiic", F_BODY, 52);
+  drawCentered("plug in a PN532", F_BOLD8, 74);
+  drawCentered("RIGHT = retry", F_BODY, 98);
+}
+static void keySecNfc(int idx, bool) {
+  if (idx == B_HOME || idx == B_LEFT) { openMenu(MENU_SEC); return; }
+  if (idx == B_RIGHT) { gNfcState = nfcProbe() ? NF_PRESENT : NF_ABSENT; renderUI(); }
+}
+static void enterSecNfc() { gNfcState = NF_IDLE; gotoState(ST_SEC_NFC); }
+
+// ---- BadUSB / DuckyScript subset (Phase 3) ---------------------------------
+// The badge enumerates as a COMPOSITE CDC+HID device (see setup()), so it can act
+// as a USB keyboard while its serial console stays alive. duckyParse() is a PURE
+// function — no Keyboard, no USB — so it drops straight into the host UBSan harness
+// (test/host/mkharness.py); execution (duckyRun*) is separate and device-only.
+enum { DK_GUI = 1, DK_CTRL = 2, DK_ALT = 4, DK_SHIFT = 8 };
+// Named non-printable keys, encoded above ASCII so `key` can hold either an ASCII
+// char (a letter in a combo, e.g. GUI r) or one of these.
+enum { DKEY_NONE = 0, DKEY_ENTER = 200, DKEY_TAB, DKEY_ESC, DKEY_DEL, DKEY_SPACE,
+       DKEY_UP, DKEY_DOWN, DKEY_LEFT, DKEY_RIGHT };
+struct DuckyAct {
+  enum Kind { D_NONE, D_STRING, D_DELAY, D_DEFAULTDELAY, D_KEYS } kind;
+  char     str[80];   // D_STRING payload
+  uint16_t num;       // D_DELAY / D_DEFAULTDELAY, ms
+  uint8_t  mods;      // D_KEYS: DK_* bitfield
+  uint8_t  key;       // D_KEYS: one ASCII char or DKEY_* named key
+};
+static uint8_t duckyMod(const char* w) {
+  if (!strcmp(w, "GUI") || !strcmp(w, "WINDOWS") || !strcmp(w, "WIN")) return DK_GUI;
+  if (!strcmp(w, "CTRL") || !strcmp(w, "CONTROL")) return DK_CTRL;
+  if (!strcmp(w, "ALT")) return DK_ALT;
+  if (!strcmp(w, "SHIFT")) return DK_SHIFT;
+  return 0;
+}
+static uint8_t duckyNamed(const char* w) {
+  if (!strcmp(w, "ENTER") || !strcmp(w, "RETURN")) return DKEY_ENTER;
+  if (!strcmp(w, "TAB")) return DKEY_TAB;
+  if (!strcmp(w, "ESC") || !strcmp(w, "ESCAPE")) return DKEY_ESC;
+  if (!strcmp(w, "DELETE") || !strcmp(w, "DEL")) return DKEY_DEL;
+  if (!strcmp(w, "SPACE")) return DKEY_SPACE;
+  if (!strcmp(w, "UP")) return DKEY_UP;
+  if (!strcmp(w, "DOWN")) return DKEY_DOWN;
+  if (!strcmp(w, "LEFT")) return DKEY_LEFT;
+  if (!strcmp(w, "RIGHT")) return DKEY_RIGHT;
+  return DKEY_NONE;
+}
+// Parse one DuckyScript line into an action. Pure and allocation-free.
+static DuckyAct duckyParse(const char* line) {
+  DuckyAct a; a.kind = DuckyAct::D_NONE; a.str[0] = 0; a.num = 0; a.mods = 0; a.key = DKEY_NONE;
+  while (*line == ' ' || *line == '\t') line++;              // trim leading ws
+  if (!*line) return a;
+  if (!strncmp(line, "REM", 3)) return a;                    // comment -> no-op
+  if (!strncmp(line, "STRING ", 7)) {
+    a.kind = DuckyAct::D_STRING;
+    snprintf(a.str, sizeof(a.str), "%s", line + 7);
+    return a;
+  }
+  if (!strncmp(line, "DELAY ", 6))         { a.kind = DuckyAct::D_DELAY;        a.num = (uint16_t)atoi(line + 6);  return a; }
+  if (!strncmp(line, "DEFAULTDELAY ", 13)) { a.kind = DuckyAct::D_DEFAULTDELAY; a.num = (uint16_t)atoi(line + 13); return a; }
+  if (!strncmp(line, "DEFAULT_DELAY ", 14)){ a.kind = DuckyAct::D_DEFAULTDELAY; a.num = (uint16_t)atoi(line + 14); return a; }
+  // Otherwise a key / modifier-combo line: tokenize and fold into mods + one key.
+  a.kind = DuckyAct::D_KEYS;
+  char buf[80]; snprintf(buf, sizeof(buf), "%s", line);
+  char* save = nullptr;
+  for (char* w = strtok_r(buf, " \t", &save); w; w = strtok_r(nullptr, " \t", &save)) {
+    uint8_t m = duckyMod(w);   if (m)  { a.mods |= m; continue; }
+    uint8_t n = duckyNamed(w); if (n)  { a.key = n;   continue; }
+    if (w[0] && !w[1]) a.key = (uint8_t)w[0];              // single char, e.g. GUI r
+  }
+  return a;
+}
+// --- device-only execution ---
+static uint8_t duckyHidKey(uint8_t k) {
+  switch (k) {
+    case DKEY_ENTER: return KEY_RETURN;
+    case DKEY_TAB:   return KEY_TAB;
+    case DKEY_ESC:   return KEY_ESC;
+    case DKEY_DEL:   return KEY_DELETE;
+    case DKEY_SPACE: return ' ';
+    case DKEY_UP:    return KEY_UP_ARROW;
+    case DKEY_DOWN:  return KEY_DOWN_ARROW;
+    case DKEY_LEFT:  return KEY_LEFT_ARROW;
+    case DKEY_RIGHT: return KEY_RIGHT_ARROW;
+    default:         return k;                             // ASCII passes through
+  }
+}
+static void duckyRunKeys(const DuckyAct& a) {
+  if (a.mods & DK_GUI)   gKbd.press(KEY_LEFT_GUI);
+  if (a.mods & DK_CTRL)  gKbd.press(KEY_LEFT_CTRL);
+  if (a.mods & DK_ALT)   gKbd.press(KEY_LEFT_ALT);
+  if (a.mods & DK_SHIFT) gKbd.press(KEY_LEFT_SHIFT);
+  uint8_t k = duckyHidKey(a.key);
+  if (k) gKbd.press(k);
+  delay(25);
+  gKbd.releaseAll();
+}
+static void duckyRunScript(const char* script) {
+  uint16_t defDelay = 0;
+  const char* p = script;
+  char line[96];
+  while (*p) {
+    int i = 0;
+    while (*p && *p != '\n' && i < (int)sizeof(line) - 1) line[i++] = *p++;
+    line[i] = 0;
+    if (*p == '\n') p++;
+    if (i && line[i - 1] == '\r') line[--i] = 0;
+    DuckyAct a = duckyParse(line);
+    switch (a.kind) {
+      case DuckyAct::D_STRING:       gKbd.print(a.str);  break;
+      case DuckyAct::D_DELAY:        delay(a.num);        break;
+      case DuckyAct::D_DEFAULTDELAY: defDelay = a.num;    break;
+      case DuckyAct::D_KEYS:         duckyRunKeys(a);     break;
+      default: break;
+    }
+    if (a.kind != DuckyAct::D_NONE && defDelay) delay(defDelay);
+  }
+}
+// A deliberately harmless demo: it only TYPES text into whatever window has focus —
+// no GUI/Run, no shell, nothing system-level. Enough to prove HID works. Later
+// phases load real scripts from LittleFS (/ducky/*.txt); this is embedded so the
+// tool works before any filesystem exists.
+static const char DUCKY_DEMO[] =
+  "REM Onetap Labs Id - BadUSB demo (authorized testing only)\n"
+  "DEFAULTDELAY 30\n"
+  "STRING Onetap Labs Id badge - BadUSB HID demo.\n"
+  "ENTER\n"
+  "STRING Authorized testing only.\n"
+  "ENTER\n";
+
+// ---- On-flash storage (Phase 4) --------------------------------------------
+// LittleFS on the partitions_lab.csv "littlefs" region. Mounted once at boot; the
+// first mount of a fresh region formats it (formatOnFail=true) and we seed the demo
+// DuckyScript so /ducky/demo.txt exists before anyone drops files over USB. gLabFsUp
+// gates every reader — if the mount ever fails, the BadUSB tool falls back to the
+// embedded DUCKY_DEMO and nothing else touches the FS.
+static bool   gLabFsUp    = false;
+static size_t gLabFsUsed  = 0;
+static size_t gLabFsTotal = 0;
+static void labFsBegin() {
+  if (!LittleFS.begin(/*formatOnFail=*/ true, "/littlefs", 10, "littlefs")) {
+    LOGT("[lab]", "LittleFS mount FAILED — BadUSB uses embedded demo");
+    gLabFsUp = false;
+    return;
+  }
+  gLabFsUp    = true;
+  gLabFsTotal = LittleFS.totalBytes();
+  if (!LittleFS.exists("/ducky")) LittleFS.mkdir("/ducky");
+  if (!LittleFS.exists("/ducky/demo.txt")) {
+    File f = LittleFS.open("/ducky/demo.txt", "w");
+    if (f) { f.print(DUCKY_DEMO); f.close(); }     // seed once; user files sit beside it
+  }
+  gLabFsUsed = LittleFS.usedBytes();
+  LOGT("[lab]", "LittleFS up: %u/%u KB used, /ducky/demo.txt %s",
+       (unsigned)(gLabFsUsed / 1024), (unsigned)(gLabFsTotal / 1024),
+       LittleFS.exists("/ducky/demo.txt") ? "ready" : "MISSING");
+}
+// Reads a DuckyScript file into a bounded buffer and runs it. Returns false if the
+// FS is down or the file is absent/empty, so the caller can fall back to embedded.
+// 2 KB cap: generous for a demo, and keeps this off the stack (static buffer).
+static bool duckyRunFile(const char* path) {
+  if (!gLabFsUp) return false;
+  File f = LittleFS.open(path, "r");
+  if (!f) return false;
+  static char buf[2048];
+  size_t n = f.readBytes(buf, sizeof(buf) - 1);
+  f.close();
+  if (!n) return false;
+  buf[n] = 0;
+  duckyRunScript(buf);
+  return true;
+}
+
+enum { UP_READY, UP_RUNNING, UP_DONE };
+static int gUsbPhase = UP_READY;
+static void drawSecUsb() {
+  secHeader("BADUSB");
+  if (gUsbPhase == UP_RUNNING) { drawCentered("Typing...", F_BODY, 66); return; }
+  if (gUsbPhase == UP_DONE) {
+    drawCentered("Sent demo script", F_BODY, 60);
+    drawCentered("RIGHT = run again", F_BOLD8, 88);
+    return;
+  }
+  drawCentered("Types into the", F_BOLD8, 44);
+  drawCentered("focused window", F_BOLD8, 60);
+  drawCentered(gLabFsUp ? "/ducky/demo.txt" : "embedded demo", F_BOLD8, 82);
+  drawCentered("RIGHT = run", F_BODY, 102);
+}
+static void keySecUsb(int idx, bool) {
+  if (idx == B_HOME || idx == B_LEFT) { openMenu(MENU_SEC); return; }
+  if (idx == B_RIGHT) {
+    gUsbPhase = UP_RUNNING; renderGame();      // paint "Typing..." first
+    // FS first, embedded fallback — instantaneous, CPU-only, no radio.
+    if (!duckyRunFile("/ducky/demo.txt")) duckyRunScript(DUCKY_DEMO);
+    gUsbPhase = UP_DONE; renderUI();
+  }
+}
+static void enterSecUsb() { gUsbPhase = UP_READY; gotoState(ST_SEC_USB); }
+
+// Authorized-use gate: stands in front of every Lab tool on the first entry of
+// each boot. RIGHT accepts (sets gLabAck) and proceeds; HOME/LEFT backs out.
+static void drawSecLegal() {
+  secHeader("AUTHORIZED USE");
+  drawCentered("Use only on systems you", F_BOLD8, 46);
+  drawCentered("own or may test.", F_BOLD8, 64);
+  drawCentered("RIGHT agree   HOME no", F_BOLD8, 100);
+}
+static void keySecLegal(int idx, bool) {
+  if      (idx == B_RIGHT) { gLabAck = true; openMenu(MENU_SEC); }
+  else if (idx == B_HOME || idx == B_LEFT) openMenu(MENU_ROOT);
+}
+#endif
+
 static const Screen SCREENS[] = {
   /* ST_PAGES    */ { drawPages,    keyPages,    0 },
   /* ST_MENU     */ { drawMenu,     keyMenu,     0 },
@@ -5976,6 +6772,15 @@ static const Screen SCREENS[] = {
   /* ST_MUSIC    */ { drawMusic,    keyMusic,    0 },
 #ifdef BADGE_EDITION_GIFT
   /* ST_GIFT     */ { drawGift,     keyGift,     0 },
+#endif
+#ifdef BADGE_EDITION_LAB
+  /* ST_SEC_WIFI   */ { drawSecWifi,   keySecWifi,  SF_NO_SLEEP },
+  /* ST_SEC_BLE    */ { drawSecBle,    keySecBle,   SF_NO_SLEEP },
+  /* ST_SEC_SUBGHZ */ { drawSecSubghz, keySecStub,  0 },
+  /* ST_SEC_USB    */ { drawSecUsb,    keySecUsb,   0 },
+  /* ST_SEC_NFC    */ { drawSecNfc,    keySecNfc,   0 },
+  /* ST_SEC_LEGAL  */ { drawSecLegal,  keySecLegal, 0 },
+  /* ST_SEC_SNIFF  */ { drawSecSniff,  keySecSniff, SF_NO_SLEEP },
 #endif
 };
 static_assert(sizeof(SCREENS) / sizeof(SCREENS[0]) == ST_COUNT, "SCREENS must cover every State");
@@ -6051,6 +6856,17 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println("\n[OneTap Labs Id] boot");
+#ifdef BADGE_EDITION_LAB
+  // Register the HID interface and (re)enumerate as a composite CDC+HID device.
+  // CDC_ON_BOOT already brought USB up as CDC-only; adding the keyboard here and
+  // calling USB.begin() again re-enumerates WITH the HID interface, without ever
+  // tearing CDC down — so the flash/console path survives. Descriptors are fixed
+  // at enumeration, so this must happen once, here, not at first use.
+  gKbd.begin();
+  USB.begin();
+  LOGT("[lab]", "composite CDC+HID up (BadUSB armed)");
+  labFsBegin();     // mount LittleFS, seed /ducky/demo.txt (Phase 4 storage)
+#endif
   const char* rr[] = {"UNKNOWN","POWERON","EXT","SW","PANIC","INT_WDT","TASK_WDT","WDT","DEEPSLEEP","BROWNOUT","SDIO"};
   int r = (int)esp_reset_reason();
   gResetReason = (r >= 0 && r <= 10) ? rr[r] : "?";

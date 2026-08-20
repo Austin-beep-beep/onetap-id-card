@@ -73,3 +73,26 @@ jobs:
           name: firmware-${{ github.sha }}
           path: .pio/build/esp32s3_n4r8/firmware.bin
           retention-days: 30
+
+  # ── 4. Lab edition build ─────────────────────────────────────────────────
+  # The security multi-tool ("R2") edition compiles under its own guard. Kept a
+  # separate job so a break in the pentest-only code can never redden or block
+  # the team build above — and so the LAB image is build-checked on every push.
+  build-lab:
+    name: Firmware build (esp32s3_n4r8_lab)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            .pio
+          key: pio-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Build
+        run: pio run -e esp32s3_n4r8_lab
