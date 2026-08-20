@@ -32,6 +32,22 @@ duefn     = grab("static const char* dueLabel(uint16_t due, char* b, size_t n) {
                  "// drawListCb does NOT clip")
 ellipsis  = grab("static const char* fitEllipsis(const char* s, const GFXfont* f, int maxW,",
                  "// Age of the cache, for the header hint.")
+# The BadUSB DuckyScript parser. Pure (no Keyboard/USB), so it lifts cleanly and
+# UBSan exercises its buffer/tokenise handling on untrusted script text. Lives in
+# the BADGE_EDITION_LAB block; the markers span the enums+struct+parse fn but stop
+# before the device-only executor that touches the HID stack.
+ducky     = grab("enum { DK_GUI = 1, DK_CTRL = 2, DK_ALT = 4, DK_SHIFT = 8 };",
+                 "// --- device-only execution ---")
+# The Phase-5 WiFi-monitor frame classifier. Pure (no esp_wifi types), so UBSan can
+# throw truncated/hostile 802.11 frames at its header-length maths and EAPOL bounds
+# check. Markers stop before the esp_wifi device engine that follows it.
+wmon      = grab("enum { WM_NONE = 0, WM_BEACON, WM_PROBE, WM_DEAUTH, WM_DATA };",
+                 "// --- wmon device engine (esp_wifi) ---")
+# The Phase-7 BLE manufacturer-data classifier (Apple Find My / AirTag detection).
+# Pure (no NimBLE), so the harness fuzzes its company-id + type bounds. The region
+# spans the BF_* enum, the BleDev decls, and the classifier, stopping before bleAdd.
+ble       = grab("enum { BF_APPLE = 1, BF_FINDMY = 2 };",
+                 "static void bleAdd(")
 
 harness = r'''
 // AUTO-GENERATED host harness. Bodies below are extracted verbatim from
@@ -94,6 +110,9 @@ static uint16_t todayDay() {
 }
 __DUEFN__
 __ELLIPSIS__
+__DUCKY__
+__WMON__
+__BLE__
 
 static char gSyncBuf[2048];
 #define time(x) (gFakeNow)
@@ -309,6 +328,115 @@ int main() {
        "short strings pass through untouched");
   }
 
+  printf("\n== 11. DuckyScript parser (BadUSB) ==\n");
+  {
+    DuckyAct a;
+    a = duckyParse("REM this is a comment");
+    ck(a.kind == DuckyAct::D_NONE, "REM -> no-op");
+    a = duckyParse("");
+    ck(a.kind == DuckyAct::D_NONE, "empty line -> no-op");
+    a = duckyParse("STRING hello world");
+    ck(a.kind == DuckyAct::D_STRING && strcmp(a.str, "hello world") == 0, "STRING payload");
+    a = duckyParse("   STRING trimmed");
+    ck(a.kind == DuckyAct::D_STRING && strcmp(a.str, "trimmed") == 0, "leading whitespace trimmed");
+    a = duckyParse("DELAY 500");
+    ck(a.kind == DuckyAct::D_DELAY && a.num == 500, "DELAY ms parsed");
+    a = duckyParse("DEFAULTDELAY 30");
+    ck(a.kind == DuckyAct::D_DEFAULTDELAY && a.num == 30, "DEFAULTDELAY ms parsed");
+    a = duckyParse("ENTER");
+    ck(a.kind == DuckyAct::D_KEYS && a.key == DKEY_ENTER && a.mods == 0, "ENTER -> named key");
+    a = duckyParse("GUI r");
+    ck(a.kind == DuckyAct::D_KEYS && (a.mods & DK_GUI) && a.key == 'r', "GUI r -> mod + char");
+    a = duckyParse("CTRL ALT DELETE");
+    ck(a.kind == DuckyAct::D_KEYS && (a.mods & DK_CTRL) && (a.mods & DK_ALT) &&
+       a.key == DKEY_DEL, "CTRL ALT DELETE combo");
+    a = duckyParse("WINDOWS");
+    ck(a.kind == DuckyAct::D_KEYS && (a.mods & DK_GUI) && a.key == 0, "lone GUI modifier, no key");
+    // Injection guard: a STRING body that looks like a command must stay literal,
+    // never re-dispatched — otherwise "STRING DELAY 5" would silently not type.
+    a = duckyParse("STRING DELAY 5");
+    ck(a.kind == DuckyAct::D_STRING && strcmp(a.str, "DELAY 5") == 0, "STRING body not re-parsed");
+    // Oversized STRING must clamp into the fixed buffer, not overrun (UBSan watches).
+    {
+      std::string big = "STRING " + std::string(300, 'Z');
+      a = duckyParse(big.c_str());
+      ck(a.kind == DuckyAct::D_STRING && strlen(a.str) < sizeof(a.str), "oversized STRING clamped");
+    }
+  }
+
+  printf("\n== 12. WiFi promiscuous frame classifier (monitor) ==\n");
+  {
+    uint8_t f[64];
+    auto reset = [&](uint8_t b0, uint8_t b1){ memset(f, 0, sizeof f); f[0]=b0; f[1]=b1; };
+    WmonClass c;
+
+    reset(0x80, 0x00);                               // mgmt / beacon (subtype 8)
+    c = wmonClassify(f, 24);
+    ck(c.kind == WM_BEACON && c.bssid == f + 16, "beacon -> BSSID at addr3");
+
+    reset(0x40, 0x00);                               // mgmt / probe request (subtype 4)
+    c = wmonClassify(f, 24);
+    ck(c.kind == WM_PROBE && c.bssid == nullptr, "probe req -> no AP BSSID");
+
+    reset(0x50, 0x00);                               // mgmt / probe response (subtype 5)
+    c = wmonClassify(f, 24);
+    ck(c.kind == WM_PROBE && c.bssid == f + 16, "probe resp -> BSSID at addr3");
+
+    reset(0xC0, 0x00);                               // mgmt / deauth (subtype 12)
+    c = wmonClassify(f, 24);
+    ck(c.kind == WM_DEAUTH, "deauth classified");
+    reset(0xA0, 0x00);                               // mgmt / disassoc (subtype 10)
+    c = wmonClassify(f, 24);
+    ck(c.kind == WM_DEAUTH, "disassoc folded into deauth");
+
+    reset(0x08, 0x00);                               // data, no QoS, 3-address
+    f[30] = 0x00; f[31] = 0x00;                      // ethertype != EAPOL
+    c = wmonClassify(f, 32);
+    ck(c.kind == WM_DATA && c.eapol == 0, "data frame, non-EAPOL");
+
+    reset(0x08, 0x00);                               // data, hdr=24, ethertype at 30..31
+    f[30] = 0x88; f[31] = 0x8E;                      // 0x888E = EAPOL
+    c = wmonClassify(f, 32);
+    ck(c.kind == WM_DATA && c.eapol == 1, "EAPOL handshake detected");
+
+    reset(0x88, 0x00);                               // QoS data (subtype 8): hdr += 2 -> 26
+    f[32] = 0x88; f[33] = 0x8E;                      // ethertype now at 32..33
+    c = wmonClassify(f, 34);
+    ck(c.kind == WM_DATA && c.eapol == 1, "QoS offset: EAPOL at hdr+2");
+
+    reset(0x08, 0x03);                               // toDS+fromDS: 4-address, hdr += 6 -> 30
+    f[36] = 0x88; f[37] = 0x8E;                      // ethertype at 36..37
+    c = wmonClassify(f, 38);
+    ck(c.kind == WM_DATA && c.eapol == 1, "4-address offset: EAPOL at hdr+6");
+
+    reset(0x08, 0x00);                               // data too short to hold an ethertype
+    c = wmonClassify(f, 24);                          // hdr+8 == 32 > 24: must not read past
+    ck(c.kind == WM_DATA && c.eapol == 0, "short data frame: no OOB read");
+
+    reset(0x80, 0x00);                               // any type, runt frame
+    c = wmonClassify(f, 10);
+    ck(c.kind == WM_NONE, "runt (<24 bytes) -> ignored");
+  }
+
+  printf("\n== 13. BLE manufacturer-data classifier (AirTag / Find My) ==\n");
+  {
+    // Apple company id 0x004C, little-endian, then type byte.
+    uint8_t findmy[] = { 0x4C, 0x00, 0x12, 0x19, 0x00 };
+    ck(bleClassifyMfg(findmy, sizeof findmy) == (BF_APPLE | BF_FINDMY),
+       "Apple offline-finding (0x12) -> tracker");
+    uint8_t apple[]  = { 0x4C, 0x00, 0x10, 0x05 };       // nearby, not Find My
+    ck(bleClassifyMfg(apple, sizeof apple) == BF_APPLE, "Apple non-0x12 -> Apple only");
+    uint8_t samsung[] = { 0x75, 0x00, 0x12, 0x19 };      // company 0x0075, not Apple
+    ck(bleClassifyMfg(samsung, sizeof samsung) == 0, "non-Apple company -> unflagged");
+    uint8_t appleShort[] = { 0x4C, 0x00 };               // company only, no type byte
+    ck(bleClassifyMfg(appleShort, sizeof appleShort) == BF_APPLE, "Apple, no type byte -> Apple only");
+    uint8_t typeCut[] = { 0x4C, 0x00, 0x12 };            // 0x12 present but len<4: must not over-read
+    ck(bleClassifyMfg(typeCut, sizeof typeCut) == BF_APPLE, "0x12 without length byte -> no OOB, Apple only");
+    uint8_t runt[] = { 0x4C };
+    ck(bleClassifyMfg(runt, 1) == 0, "1-byte blob -> unflagged");
+    ck(bleClassifyMfg(nullptr, 8) == 0, "null blob -> unflagged");
+  }
+
   printf("\n%s (%d failure%s)\n", fails ? "FAILURES" : "ALL PASS", fails,
          fails == 1 ? "" : "s");
   return fails ? 1 : 0;
@@ -319,6 +447,9 @@ harness = (harness.replace("__STRUCTS__", structs)
                   .replace("__TIMEADOPT__", timeadopt)
                   .replace("__PARSEFN__", parsefn)
                   .replace("__DUEFN__", duefn)
-                  .replace("__ELLIPSIS__", ellipsis))
+                  .replace("__ELLIPSIS__", ellipsis)
+                  .replace("__DUCKY__", ducky)
+                  .replace("__WMON__", wmon)
+                  .replace("__BLE__", ble))
 OUT.write_text(harness)
 print(f"wrote {OUT} ({len(harness)} bytes)")
