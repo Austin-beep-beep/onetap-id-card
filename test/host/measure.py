@@ -33,6 +33,7 @@ ALIASES = {
     "F_BOLD8": "Aftika_Bold8pt7b",
     "F_HEAD": "Aftika_SemiBold9pt7b",
     "F_BODY": "Aftika_Regular9pt7b",
+    "F_MICRO5": "Micro5x7",
 }
 
 
